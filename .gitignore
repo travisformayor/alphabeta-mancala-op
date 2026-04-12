@@ -1,0 +1,13 @@
+# System
+.DS_Store
+
+# Python
+__pycache__/
+
+# LaTeX
+*.aux
+*.log
+*.fls
+*.out
+*.fdb_latexmk
+*.synctex.gz
