@@ -1,17 +1,22 @@
 """
 Game runner for Mancala project
 
-Flags: 
+Flags:
   --p1, --p2: random, minimax, alphabeta
   --depth: int
   --games: int
   --seed (default = 1): int
   --alt-eval: use the custom utility function instead of the default
+  --parallel: run via tournament.run_tournament (multiprocessing across
+              games). Only valid for p1=random, p2=alphabeta, default
+              eval -- it's the v2-optimized path. Seeds used are
+              [seed, seed+1, ..., seed+games-1].
 
 Examples:
   python3 run_games.py --p1 random --p2 minimax --depth 2 --games 1 --seed 5
   python3 run_games.py --p1 random --p2 alphabeta --depth 10 --games 100
   python3 run_games.py --p1 random --p2 alphabeta --depth 5 --games 100 --alt-eval
+  python3 run_games.py --p1 random --p2 alphabeta --depth 10 --games 100 --parallel
 """
 
 import random
@@ -34,11 +39,14 @@ from players import (
 
 
 def parse_args(argv):
-    args = {"seed": 1, "alt_eval": False}
+    args = {"seed": 1, "alt_eval": False, "parallel": False}
     i = 0
     while i < len(argv):
         if argv[i] == "--alt-eval":
             args["alt_eval"] = True
+            i += 1
+        elif argv[i] == "--parallel":
+            args["parallel"] = True
             i += 1
         else:
             key = argv[i].lstrip("-").replace("-", "_")
@@ -150,8 +158,43 @@ def play_games(p1_type, p2_type, depth, num_games, seed, alt_eval=False):
     print(f"Total time:          {total_time:.1f}s")
 
 
+def play_games_parallel(depth, num_games, seed):
+    """Route through tournament.run_tournament (multiprocessing)."""
+    from tournament import run_tournament
+
+    print(f"random vs. alphabeta, {num_games} games, depth {depth} (parallel)")
+
+    seeds = [seed + i for i in range(num_games)]
+    r = run_tournament(depth, seeds)
+
+    p1_wins = sum(1 for w in r["winners"] if w == 1)
+    p2_wins = sum(1 for w in r["winners"] if w == 2)
+    ties = sum(1 for w in r["winners"] if w == 0)
+    avg_turns = sum(r["turns"]) / num_games
+    avg_p1_score = sum(r["p1_scores"]) / num_games
+    avg_p2_score = sum(r["p2_scores"]) / num_games
+
+    print(f"\nResults:")
+    print(f"P1 (random) wins:    {p1_wins} ({p1_wins * 100 // num_games}%)")
+    print(f"P2 (alphabeta) wins: {p2_wins} ({p2_wins * 100 // num_games}%)")
+    print(f"Ties:                {ties} ({ties * 100 // num_games}%)")
+    print(f"Avg turns/game:      {avg_turns:.1f}")
+    print(f"Avg P1 score:        {avg_p1_score:.1f}")
+    print(f"Avg P2 score:        {avg_p2_score:.1f}")
+    print(f"Total time:          {r['wall_time_s']:.1f}s")
+
+
 def main():
     args = parse_args(sys.argv[1:])
-    play_games(args["p1"], args["p2"], args["depth"], args["games"], args["seed"], args["alt_eval"])
+    if args["parallel"]:
+        if args["p1"] != "random" or args["p2"] != "alphabeta":
+            sys.exit("--parallel requires --p1 random --p2 alphabeta "
+                     "(tournament.run_tournament is hardcoded for that shape)")
+        if args["alt_eval"]:
+            sys.exit("--parallel does not support --alt-eval "
+                     "(tournament.run_tournament uses the default rubric evaluate)")
+        play_games_parallel(args["depth"], args["games"], args["seed"])
+    else:
+        play_games(args["p1"], args["p2"], args["depth"], args["games"], args["seed"], args["alt_eval"])
 
 main()
