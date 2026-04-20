@@ -38,18 +38,26 @@ from players import (
 )
 
 
+_VALUE_ARGS = {"p1", "p2", "depth", "games", "seed"}
+_BOOL_ARGS = {"alt-eval", "parallel"}
+_KNOWN = _VALUE_ARGS | _BOOL_ARGS
+
+
 def parse_args(argv):
     args = {"seed": 1, "alt_eval": False, "parallel": False}
     i = 0
     while i < len(argv):
-        if argv[i] == "--alt-eval":
-            args["alt_eval"] = True
-            i += 1
-        elif argv[i] == "--parallel":
-            args["parallel"] = True
+        flag = argv[i].lstrip("-")
+        if flag not in _KNOWN:
+            known_list = ", ".join(f"--{f}" for f in sorted(_KNOWN))
+            sys.exit(f"unknown arg: {argv[i]}\nknown args: {known_list}")
+        key = flag.replace("-", "_")
+        if flag in _BOOL_ARGS:
+            args[key] = True
             i += 1
         else:
-            key = argv[i].lstrip("-").replace("-", "_")
+            if i + 1 >= len(argv):
+                sys.exit(f"{argv[i]} requires a value")
             val = argv[i + 1]
             if key in ("depth", "games", "seed"):
                 val = int(val)
