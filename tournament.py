@@ -2,7 +2,7 @@
 Tournament runner for Mancala: alphabeta vs random across many seeded games.
 
 This module is the v2 optimization target. Both the alphabeta player and
-the tournament driver itself are in scope. `logic.py` (game rules) and
+the tournament driver itself are in scope. The game rules in `logic.py` and
 `minimax_player` in `players.py` (semantic oracle for the equivalence
 gate) stay pinned.
 
