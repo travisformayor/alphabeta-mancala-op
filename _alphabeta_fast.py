@@ -204,25 +204,19 @@ def _apply_move_list_p2(board, pit, _NEXT=_NEXT_P2):
 # ---------------------------------------------------------------------------
 # Per-player geometry constants
 # ---------------------------------------------------------------------------
-# Each side's "my pits / my mancala / opposing mancala / opposing pits_end".
-# Picked once at `alphabeta_player` entry via `_PLAYER_CONSTANTS[max_player]`.
-# Keeping this at module scope means the setup step in `alphabeta_player`
-# is a dict lookup instead of a 25-line if/else.
+# Each side's geometry bundled as a tuple so the setup block can unpack
+# it in one line. Picked once at `alphabeta_player` entry.
 #
-# Semantics (see logic.py for the full board layout):
+# Tuple layout (see logic.py for the full board layout):
+#   (pits_start, pits_end, mancala, opp_mancala, opp_pits_end)
+#
 #   pits_start .. pits_end  -- inclusive pit indices belonging to the player
 #   mancala                 -- that player's mancala index
 #   opp_mancala             -- opponent's mancala index (skipped while sowing)
 #   opp_pits_end            -- opponent's last pit index (used for captures)
-_PLAYER_CONSTANTS = {
-    1: {
-        "pits_start": 0, "pits_end": 5, "mancala": 6,
-        "opp_mancala": 13, "opp_pits_end": 12,
-    },
-    2: {
-        "pits_start": 7, "pits_end": 12, "mancala": 13,
-        "opp_mancala": 6, "opp_pits_end": 5,
-    },
+_PLAYER_GEOMETRY = {
+    1: (0, 5, 6, 13, 12),
+    2: (7, 12, 13, 6, 5),
 }
 
 
@@ -252,6 +246,50 @@ def _fast_eval_p2(b):
         return (b[13] + p2) - (b[6] + p1)
     return b[13] - b[6]
 
+# Per-side helpers/tables bundled as a tuple, parallel to _PLAYER_GEOMETRY:
+#   (apply_move_list, valid_moves, NEXT_sow_table, PREV_sow_table)
+# max_value always moves as max_player; min_value always moves as the
+# opponent. Binding the right specialization once at call entry avoids
+# the `if player == 1` branch per node; the list-returning apply
+# variants skip `tuple(b)` per child (see `_apply_move_list_pN`).
+_PLAYER_SIDE_TABLES = {
+    1: (_apply_move_list_p1, _valid_moves_p1, _NEXT_P1, _PREV_P1),
+    2: (_apply_move_list_p2, _valid_moves_p2, _NEXT_P2, _PREV_P2),
+}
+
+
+def _bind_eval(eval_fn, max_player):
+    """Return ``(fast_eval, term_eval)`` bound for this call.
+
+    `fast_eval(board)` is 1-arg: either the specialized inline variant
+    (when `eval_fn is logic.evaluate`) or a thin shim that locks
+    `max_player` into a custom eval_fn.
+
+    `term_eval(board, p1_sum, p2_sum)` is the [B] terminal-eval helper.
+    It reuses pre-computed pit sums from the caller so terminal evaluation
+    skips the 12-add recomputation inside `fast_eval`. One extra Python
+    call per [B] hit, but 12 fewer adds. For custom eval_fn it just
+    delegates to `fast_eval(board)`.
+    """
+    if eval_fn is evaluate:
+        if max_player == 1:
+            fast_eval = _fast_eval_p1
+            def term_eval(b, p1, p2):
+                return (b[6] + p1) - (b[13] + p2)
+        else:
+            fast_eval = _fast_eval_p2
+            def term_eval(b, p1, p2):
+                return (b[13] + p2) - (b[6] + p1)
+    else:
+        _orig = eval_fn
+        _mp = max_player
+        def fast_eval(board, _orig=_orig, _mp=_mp):
+            return _orig(board, _mp)
+        def term_eval(b, p1, p2, _fe=fast_eval):
+            return _fe(b)
+    return fast_eval, term_eval
+
+
 def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     """Return the best move for `player` via alpha-beta minimax to
     `max_depth` plies. The returned move is equivalent to the textbook
@@ -262,93 +300,39 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     are re-implemented inline in the hot helpers and must stay in sync.
     """
     # ----- Setup (cold path; runs once per call) --------------------------
-
     max_player = player
     INF = math.inf
     NEG_INF = -INF
 
-    # Pick a 1-arg eval: specialized inline version if `eval_fn is evaluate`,
-    # else a small shim that locks `max_player` in so the inner helpers can
-    # always call `_fast_eval(board)` with a single positional arg.
-    _eval_is_default = eval_fn is evaluate
-    if _eval_is_default:
-        _fast_eval = _fast_eval_p1 if max_player == 1 else _fast_eval_p2
-    else:
-        _mp = max_player
-        _orig_eval = eval_fn
-        def _fast_eval(board, _orig=_orig_eval, _mp=_mp):
-            return _orig(board, _mp)
-    _is_p1_max = (max_player == 1)
+    # [A/B] Eval bindings -- specialized fast_eval + reuse-sums term_eval.
+    _fast_eval, _term_eval = _bind_eval(eval_fn, max_player)
 
-    # [B] terminal-eval helper bound once per alphabeta_player call.
-    # Skips the 12-add pit-sum recomputation inside _fast_eval by
-    # taking pre-computed _p1/_p2 from the caller. Identical
-    # semantics to _fast_eval_pN's terminal branch for default eval,
-    # and falls back to _fast_eval for custom eval_fn. One extra
-    # Python call per [B] hit, but 12 fewer adds.
-    if _eval_is_default:
-        if _is_p1_max:
-            def _term_eval(b, p1, p2):
-                return (b[6] + p1) - (b[13] + p2)
-        else:
-            def _term_eval(b, p1, p2):
-                return (b[13] + p2) - (b[6] + p1)
-    else:
-        def _term_eval(b, p1, p2, _fe=_fast_eval):
-            return _fe(b)
+    # Per-side helpers/tables (apply_move, valid-moves, sow-step lookups).
+    # Tuple layout is documented at _PLAYER_SIDE_TABLES.
+    _mx_apply, _mx_valid, _mx_next, _mx_prev = _PLAYER_SIDE_TABLES[max_player]
+    _mn_apply, _mn_valid, _mn_next, _mn_prev = _PLAYER_SIDE_TABLES[3 - max_player]
 
-    # Pick per-player specialized apply_move. max_value always moves as
-    # max_player; min_value always moves as the opponent. Binding the
-    # right specialization once avoids the `if player == 1` branch per call,
-    # and the list-returning variants skip `tuple(b)` per child (see
-    # _apply_move_list_pN docstrings).
-    if _is_p1_max:
-        _mx_apply = _apply_move_list_p1
-        _mn_apply = _apply_move_list_p2
-        _mx_next = _NEXT_P1
-        _mn_next = _NEXT_P2
-        _mx_prev = _PREV_P1
-        _mn_prev = _PREV_P2
-        _mx_valid = _valid_moves_p1
-        _mn_valid = _valid_moves_p2
-    else:
-        _mx_apply = _apply_move_list_p2
-        _mn_apply = _apply_move_list_p1
-        _mx_next = _NEXT_P2
-        _mn_next = _NEXT_P1
-        _mx_prev = _PREV_P2
-        _mn_prev = _PREV_P1
-        _mx_valid = _valid_moves_p2
-        _mn_valid = _valid_moves_p1
+    # Per-side geometry. "_mx_" is the side that `max_value` acts as;
+    # "_mn_" is the side that `min_value` acts as. Each helper sees its
+    # own side as "my" and its opponent's side as "grandchild" (the
+    # grandchild layer's mover is the opponent). Tuple layout is
+    # documented at _PLAYER_GEOMETRY.
+    (_mx_pits_start, _mx_pits_end, _mx_mancala,
+     _mx_opp_mancala, _mx_opp_pits_end) = _PLAYER_GEOMETRY[max_player]
+    (_mn_pits_start, _mn_pits_end, _mn_mancala,
+     _mn_opp_mancala, _mn_opp_pits_end) = _PLAYER_GEOMETRY[3 - max_player]
 
-    # Geometry for the two sides. "_mx_" = the side that `max_value` acts
-    # as, "_mn_" = the side that `min_value` acts as. Each helper sees its
-    # own side as "my" and its opponent's side as "grandchild" because the
-    # grandchild layer's mover is the opponent.
-    _mx = _PLAYER_CONSTANTS[max_player]
-    _mn = _PLAYER_CONSTANTS[3 - max_player]  # the other player
-    _mx_pits_start, _mx_pits_end = _mx["pits_start"], _mx["pits_end"]
-    _mx_mancala, _mx_opp_mancala = _mx["mancala"], _mx["opp_mancala"]
-    _mx_opp_pits_end = _mx["opp_pits_end"]
-    _mn_pits_start, _mn_pits_end = _mn["pits_start"], _mn["pits_end"]
-    _mn_mancala, _mn_opp_mancala = _mn["mancala"], _mn["opp_mancala"]
-    _mn_opp_pits_end = _mn["opp_pits_end"]
-
-    # Precomputed `next_player` constants. Since `max_value` always runs
-    # with `current_player == max_player` and `min_value` with the opposite,
-    # the "next player" after each helper is a constant across the call.
+    # Precomputed next-player constants. `max_value` always runs as
+    # max_player, `min_value` always as the opponent, so the "next
+    # player" is a constant across the whole call.
     _max_next_player = 3 - max_player
     _min_next_player = max_player
 
-    # ----- Hot helpers (one of two specializations; both pairs below) -----
-
-    # ----- Unified hot helpers (works for both default and custom eval) ----
+    # ----- Hot helpers ----------------------------------------------------
     # Every eval site calls `_fast_eval(board)`. When eval_fn is the default
-    # `logic.evaluate`, `_fast_eval` is the specialized 1-arg `_fast_eval_p1`
-    # or `_fast_eval_p2` picked above -- a direct function call with no
-    # extra wrapping. When eval_fn is custom, `_fast_eval` is the thin shim
-    # that binds max_player into the user's eval_fn. Same helper bodies
-    # serve both paths.
+    # `logic.evaluate`, that's the specialized 1-arg `_fast_eval_p{1,2}`
+    # -- a direct function call with no extra wrapping. For custom eval_fn
+    # it's the thin shim bound above. Same helper bodies serve both paths.
     def max_value(board, current_player, depth, alpha, beta,
                   _get_valid_moves=_mx_valid,
                   _apply_move=_mx_apply,
@@ -373,11 +357,11 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                   _next_player=_max_next_player,
                   _term=_term_eval,
                   _min_value=None):
-        """Custom-eval MAX helper. Same branch shape as the default
-        variant ([A]-[G] per the module docstring), but every eval
-        site goes through `_fast_eval(board)` -- the shim defined in
-        `alphabeta_player`'s setup -- instead of inlining arithmetic.
-        No `_is_p1_max` argument because the shim bakes `max_player` in.
+        """MAX-side helper. Dispatches on how close `depth` is to
+        `max_depth` through branches [A]..[G] (see module docstring).
+        Every eval site goes through `_fast_eval(board)` -- either the
+        specialized 1-arg default variant or a shim for a custom eval_fn,
+        both bound during `alphabeta_player` setup.
         """
         # [A] Leaf.
         if depth >= _max_depth:
@@ -393,7 +377,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         value = _NEG_INF
         next_depth = depth + 1
         actions = _get_valid_moves(board)
-        # [C] Deep ordered.
+        # [C] Deep ordered: we're at least 3 plies from the leaves, so
+        # evaluate each child once for ordering and recurse normally.
         if next_depth + 2 < _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
@@ -408,8 +393,14 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     value = child
                     if child > alpha:
                         alpha = child
-        # [D] GGP ordered (custom-eval variant). Same structure as the
-        # default-eval [D] branch; every eval site uses the shim.
+        # [D] GGP (great-grandparent) ordered: one-ply-deeper than [F],
+        # so we inline TWO layers (grandchild + great-grandchild) per
+        # ordered child. Structure per ordered `new_board`:
+        #   terminal? eval : inline-min-layer { inline-max-leaf-layer }
+        # Three nested alpha-beta cutoffs fire here:
+        #   * outer max (this node)    on `child >= beta`
+        #   * inner min (grandchild)   on `gc_child <= alpha`
+        #   * innermost max (ggc leaf) on `leaf_val >= sub_beta`
         elif next_depth + 2 == _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
@@ -430,6 +421,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_stones = buf[gc_board_pos]
                         if gc_stones == 0:
                             continue
+                        # --- grandchild sow ---
                         buf[gc_board_pos] = 0
                         gc_pos = gc_board_pos
                         gc_rem = gc_stones
@@ -437,6 +429,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             gc_pos = _gc_next[gc_pos]
                             buf[gc_pos] += 1
                             gc_rem -= 1
+                        # --- grandchild capture ---
                         gc_captured = False
                         gc_opposite_pos = -1
                         gc_opponent_stones = 0
@@ -449,6 +442,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 buf[gc_opposite_pos] = 0
                                 gc_captured = True
 
+                        # --- inline ggc max-leaf-layer or terminal eval ---
                         gcp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
                         gcp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
                         if gcp1 == 0 or gcp2 == 0:
@@ -460,6 +454,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 ggc_stones = buf[ggc_board_pos]
                                 if ggc_stones == 0:
                                     continue
+                                # --- ggc sow ---
                                 buf[ggc_board_pos] = 0
                                 ggc_pos = ggc_board_pos
                                 ggc_rem = ggc_stones
@@ -467,6 +462,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                     ggc_pos = _my_next[ggc_pos]
                                     buf[ggc_pos] += 1
                                     ggc_rem -= 1
+                                # --- ggc capture ---
                                 ggc_captured = False
                                 ggc_opposite_pos = -1
                                 ggc_opponent_stones = 0
@@ -479,8 +475,10 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                         buf[ggc_opposite_pos] = 0
                                         ggc_captured = True
 
+                                # --- ggc leaf eval ---
                                 leaf_val = _fast_eval(buf)
 
+                                # --- ggc unsow-capture + unsow ---
                                 if ggc_captured:
                                     buf[ggc_opposite_pos] = ggc_opponent_stones
                                     buf[ggc_pos] = 1
@@ -492,6 +490,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                     ggc_rem -= 1
                                 buf[ggc_board_pos] = ggc_stones
 
+                                # --- alpha-beta merge (innermost max) ---
                                 if leaf_val > gg_value:
                                     if leaf_val >= sub_beta:
                                         gg_value = leaf_val
@@ -499,6 +498,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                     gg_value = leaf_val
                             gc_child = gg_value
 
+                        # --- grandchild unsow-capture + unsow ---
                         if gc_captured:
                             buf[gc_opposite_pos] = gc_opponent_stones
                             buf[gc_pos] = 1
@@ -510,6 +510,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             gc_rem -= 1
                         buf[gc_board_pos] = gc_stones
 
+                        # --- alpha-beta merge (inner min) ---
                         if gc_child < sub_value:
                             if gc_child <= alpha:
                                 sub_value = gc_child
@@ -519,6 +520,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 sub_beta = gc_child
                     child = sub_value
 
+                # --- alpha-beta merge (outer max) ---
                 if child > value:
                     if child >= beta:
                         return child
@@ -527,7 +529,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         alpha = child
         # [E] Leaf-parent fallback: children are leaves. Mostly dead
         # during the d7 benchmark (GGP-ordered catches the len>1 case);
-        # live at low-depth correctness gates.
+        # alive at low-depth correctness gates.
         elif next_depth >= _max_depth:
             for action in actions:
                 new_board, next_player = _apply_move(board, action)
@@ -540,7 +542,9 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         alpha = child
         # [F] Grandparent inline (no outer ordering): one ply from the
         # leaves, len<=1 or ordering skipped. Inline the grandchild
-        # layer directly on `buf` via make/unmake.
+        # layer directly on `buf` via make/unmake. Structure per outer
+        # `pit`: sow -> capture -> (terminal? eval : inline min-ply) ->
+        # unsow-capture -> unsow -> alpha-beta merge into `value`.
         elif next_depth + 1 >= _max_depth:
             buf = list(board)
             for pit in range(1, 7):
@@ -548,6 +552,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 stones = buf[board_pos]
                 if stones == 0:
                     continue
+                # --- outer sow ---
                 buf[board_pos] = 0
                 pos = board_pos
                 rem = stones
@@ -555,6 +560,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     pos = _my_next[pos]
                     buf[pos] += 1
                     rem -= 1
+                # --- outer capture (may be no-op) ---
                 captured = False
                 opposite_pos = -1
                 opponent_stones = 0
@@ -567,6 +573,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         buf[opposite_pos] = 0
                         captured = True
 
+                # --- inline min-ply (grandchild layer) or terminal eval ---
                 p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
                 p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
                 if p1_sum == 0 or p2_sum == 0:
@@ -578,6 +585,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_stones = buf[gc_board_pos]
                         if gc_stones == 0:
                             continue
+                        # --- grandchild sow ---
                         buf[gc_board_pos] = 0
                         gc_pos = gc_board_pos
                         gc_rem = gc_stones
@@ -585,6 +593,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             gc_pos = _gc_next[gc_pos]
                             buf[gc_pos] += 1
                             gc_rem -= 1
+                        # --- grandchild capture ---
                         gc_captured = False
                         gc_opposite_pos = -1
                         gc_opponent_stones = 0
@@ -596,7 +605,9 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 buf[gc_pos] = 0
                                 buf[gc_opposite_pos] = 0
                                 gc_captured = True
+                        # --- grandchild leaf eval ---
                         gc_val = _fast_eval(buf)
+                        # --- grandchild unsow-capture + unsow ---
                         if gc_captured:
                             buf[gc_opposite_pos] = gc_opponent_stones
                             buf[gc_pos] = 1
@@ -607,6 +618,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             gc_pos = _gc_prev[gc_pos]
                             gc_rem -= 1
                         buf[gc_board_pos] = gc_stones
+                        # --- alpha-beta merge (min side) ---
                         if gc_val < sub_value:
                             if gc_val <= alpha:
                                 sub_value = gc_val
@@ -614,6 +626,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             sub_value = gc_val
                     child = sub_value
 
+                # --- outer unsow-capture + unsow ---
                 if captured:
                     buf[opposite_pos] = opponent_stones
                     buf[pos] = 1
@@ -625,12 +638,14 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     rem -= 1
                 buf[board_pos] = stones
 
+                # --- alpha-beta merge (max side) ---
                 if child > value:
                     if child >= beta:
                         return child
                     value = child
                     if child > alpha:
                         alpha = child
+        # [G] Fallback: len(actions) == 1, not a leaf-parent or grandparent case.
         else:
             for action in actions:
                 new_board, next_player = _apply_move(board, action)
@@ -667,9 +682,11 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                   _next_player=_min_next_player,
                   _term=_term_eval,
                   _max_value=None):
-        """Custom-eval MIN helper. Mirror of the custom MAX helper
-        with cutoff sense flipped. No [D] GGP-ordered branch; see the
-        default-variant MIN docstring for the reason.
+        """MIN-side helper. Mirror of `max_value` with cutoff sense
+        flipped. No [D] GGP-ordered branch: due to min/max alternation,
+        min-side calls pass through max-side's [D] branch at the
+        relevant depths, so duplicating it here would be dead code on
+        the d7 benchmark.
         """
         # [A] Leaf.
         if depth >= _max_depth:
@@ -685,7 +702,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         value = _INF
         next_depth = depth + 1
         actions = _get_valid_moves(board)
-        # [C] Deep ordered.
+        # [C] Deep ordered: we're at least 2 plies from the leaves,
+        # so evaluate each child once for ordering and recurse normally.
         if next_depth + 1 < _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
@@ -700,6 +718,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     value = child
                     if child < beta:
                         beta = child
+        # [E] Leaf-parent fallback: children are leaves.
         elif next_depth >= _max_depth:
             for action in actions:
                 new_board, next_player = _apply_move(board, action)
@@ -710,6 +729,9 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     value = child
                     if child < beta:
                         beta = child
+        # [F] Grandparent inline: mirror of MAX [F]; see that docstring.
+        # Inner cutoff is `>= beta` (max side, from grandchild's POV) and
+        # outer cutoff is `<= alpha` (min side from this node's POV).
         elif next_depth + 1 >= _max_depth:
             buf = list(board)
             for pit in range(1, 7):
@@ -717,6 +739,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 stones = buf[board_pos]
                 if stones == 0:
                     continue
+                # --- outer sow ---
                 buf[board_pos] = 0
                 pos = board_pos
                 rem = stones
@@ -724,6 +747,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     pos = _my_next[pos]
                     buf[pos] += 1
                     rem -= 1
+                # --- outer capture (may be no-op) ---
                 captured = False
                 opposite_pos = -1
                 opponent_stones = 0
@@ -736,6 +760,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         buf[opposite_pos] = 0
                         captured = True
 
+                # --- inline max-ply (grandchild layer) or terminal eval ---
                 p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
                 p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
                 if p1_sum == 0 or p2_sum == 0:
@@ -747,6 +772,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_stones = buf[gc_board_pos]
                         if gc_stones == 0:
                             continue
+                        # --- grandchild sow ---
                         buf[gc_board_pos] = 0
                         gc_pos = gc_board_pos
                         gc_rem = gc_stones
@@ -754,6 +780,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             gc_pos = _gc_next[gc_pos]
                             buf[gc_pos] += 1
                             gc_rem -= 1
+                        # --- grandchild capture ---
                         gc_captured = False
                         gc_opposite_pos = -1
                         gc_opponent_stones = 0
@@ -765,7 +792,9 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 buf[gc_pos] = 0
                                 buf[gc_opposite_pos] = 0
                                 gc_captured = True
+                        # --- grandchild leaf eval ---
                         gc_val = _fast_eval(buf)
+                        # --- grandchild unsow-capture + unsow ---
                         if gc_captured:
                             buf[gc_opposite_pos] = gc_opponent_stones
                             buf[gc_pos] = 1
@@ -776,6 +805,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             gc_pos = _gc_prev[gc_pos]
                             gc_rem -= 1
                         buf[gc_board_pos] = gc_stones
+                        # --- alpha-beta merge (max side) ---
                         if gc_val > sub_value:
                             if gc_val >= beta:
                                 sub_value = gc_val
@@ -783,6 +813,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                             sub_value = gc_val
                     child = sub_value
 
+                # --- outer unsow-capture + unsow ---
                 if captured:
                     buf[opposite_pos] = opponent_stones
                     buf[pos] = 1
@@ -794,12 +825,14 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                     rem -= 1
                 buf[board_pos] = stones
 
+                # --- alpha-beta merge (min side) ---
                 if child < value:
                     if child <= alpha:
                         return child
                     value = child
                     if child < beta:
                         beta = child
+        # [G] Fallback.
         else:
             for action in actions:
                 new_board, next_player = _apply_move(board, action)
@@ -812,44 +845,35 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         beta = child
         return value
 
-    # See the matching comment in the default-pair branch above for
-    # why we patch mutual recursion via `__defaults__`.
+    # Patch mutual recursion via `__defaults__`: each helper's last
+    # default parameter is the other helper. Setting it here (rather
+    # than via a closure lookup or module-level var) keeps the cross-
+    # reference as a LOAD_FAST from the default slot inside the hot
+    # loops.
     max_value.__defaults__ = max_value.__defaults__[:-1] + (min_value,)
     min_value.__defaults__ = min_value.__defaults__[:-1] + (max_value,)
 
     # ----- Root loop -----------------------------------------------------
-    # Pick the child with the highest `min_value(...)` value. At max_depth
-    # >= 2 we also order the children by eval_fn (same pattern as [C] in
-    # the helpers) -- the root is called ~once per AI move, so ordering
-    # overhead is paid rarely but propagates a tighter alpha through the
-    # entire subtree. The best_action is chosen by strict `>`, matching
-    # textbook alpha-beta (first best on ties in visit order).
-    value = -INF
-    alpha = -INF
+    # Pick the child with the highest `min_value(...)` value. We order
+    # children by eval_fn (same pattern as [C] in the helpers) so a
+    # tighter alpha propagates through the whole subtree -- the root is
+    # called once per AI move, so ordering overhead is paid rarely.
+    # `best_action` is chosen by strict `>`, matching textbook alpha-beta
+    # (first best on ties in visit order).
+    value = NEG_INF
+    alpha = NEG_INF
     beta = INF
     best_action = None
-    _root_next = _max_next_player
-    if max_depth >= 2:
-        scored = []
-        for action in _mx_valid(board):
-            new_board, _np = _mx_apply(board, action)
-            scored.append((_fast_eval(new_board), action, new_board))
-        scored.sort(key=_first, reverse=True)
-        for _score, action, new_board in scored:
-            child_value = min_value(new_board, _root_next, 1, alpha, beta)
-            if child_value > value:
-                value = child_value
-                best_action = action
-            if value > alpha:
-                alpha = value
-    else:
-        # max_depth == 1: one ply only, skip the sort (no subtree to prune).
-        for action in _mx_valid(board):
-            new_board, _np = _mx_apply(board, action)
-            child_value = min_value(new_board, _root_next, 1, alpha, beta)
-            if child_value > value:
-                value = child_value
-                best_action = action
-            if value > alpha:
-                alpha = value
+    scored = []
+    for action in _mx_valid(board):
+        new_board, _np = _mx_apply(board, action)
+        scored.append((_fast_eval(new_board), action, new_board))
+    scored.sort(key=_first, reverse=True)
+    for _score, action, new_board in scored:
+        child_value = min_value(new_board, _max_next_player, 1, alpha, beta)
+        if child_value > value:
+            value = child_value
+            best_action = action
+        if value > alpha:
+            alpha = value
     return best_action
