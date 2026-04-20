@@ -292,12 +292,26 @@ def _bind_eval(eval_fn, max_player):
 
 def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     """Return the best move for `player` via alpha-beta minimax to
-    `max_depth` plies. The returned move is equivalent to textbook
-    alpha-beta; only the runtime is optimized.
+    `max_depth` plies. The returned move has the same minimax value a
+    textbook alpha-beta would return at the same depth; only the
+    runtime is optimized. (Move ordering may tie-break to a different
+    member of the tied-optimal set than natural-order minimax; this is
+    semantically equivalent -- see the `minimax_equivalence` gate in
+    `.evo/project.md` for how the project treats this.)
 
-    See the module docstring for the dispatch structure and specialization
-    strategy. `logic.py` is the source of truth for game rules; primitives
-    are re-implemented inline in the hot helpers and must stay in sync.
+    Preconditions:
+      - ``player`` must be 1 or 2 (the whole `logic.py` contract).
+      - ``max_depth`` must be >= 1.
+      - ``eval_fn`` must accept ``(board, max_player)`` where ``board``
+        is a 14-element sequence (any `__getitem__`-supporting type,
+        e.g. tuple or list). The inline branches pass a mutable `list`
+        to ``eval_fn``, so a custom eval that mutates its argument will
+        corrupt the search.
+
+    See the module docstring for the dispatch structure and
+    specialization strategy. `logic.py` is the source of truth for game
+    rules; primitives are re-implemented inline in the hot helpers and
+    must stay in sync.
     """
     # ----- Setup (cold path; runs once per call) --------------------------
     max_player = player
@@ -845,11 +859,24 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         beta = child
         return value
 
-    # Patch mutual recursion via `__defaults__`: each helper's last
-    # default parameter is the other helper. Setting it here (rather
-    # than via a closure lookup or module-level var) keeps the cross-
-    # reference as a LOAD_FAST from the default slot inside the hot
-    # loops.
+    # Patch mutual recursion via `__defaults__`: each helper's LAST
+    # default parameter is the other helper, currently set to None.
+    # Setting it here (rather than via a closure lookup or module-level
+    # var) keeps the cross-reference as a LOAD_FAST from the default
+    # slot inside the hot loops.
+    #
+    # WARNING: this assumes `_min_value` / `_max_value` is the last
+    # kwarg in each helper's signature. If that order is ever changed,
+    # the slice below patches the wrong slot and mutual calls silently
+    # pick up `None` -> TypeError on first recursion.
+    assert max_value.__defaults__[-1] is None, (
+        "max_value's last default must be `_min_value=None` for the "
+        "__defaults__ patch below to hit the correct slot."
+    )
+    assert min_value.__defaults__[-1] is None, (
+        "min_value's last default must be `_max_value=None` for the "
+        "__defaults__ patch below to hit the correct slot."
+    )
     max_value.__defaults__ = max_value.__defaults__[:-1] + (min_value,)
     min_value.__defaults__ = min_value.__defaults__[:-1] + (max_value,)
 

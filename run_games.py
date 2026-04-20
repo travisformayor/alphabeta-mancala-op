@@ -44,7 +44,6 @@ Module layout (top to bottom):
 """
 
 import argparse
-import atexit
 import multiprocessing as mp
 import os
 import random
@@ -222,7 +221,7 @@ def play_games(p1_type, p2_type, depth, num_games, seed, alt_eval=False):
 # Parallel tournament (random-vs-alphabeta, default eval; fast path)
 # ===========================================================================
 #
-# Four cooperating sections:
+# Three cooperating sections:
 #
 #   1. Single-game core (_play_tournament_game)
 #        One cached game loop used by both the parallel workers and the
@@ -234,18 +233,15 @@ def play_games(p1_type, p2_type, depth, num_games, seed, alt_eval=False):
 #        AI-on-move positions reachable after one more ply of P1 random
 #        play, then fans them across the pool. The result is a
 #        pre-populated cache shared with every worker.
-#   3. LPT scheduling (_lpt_order)
-#        Longest-processing-time-first: seeds sorted by an empirical
-#        turn-count estimate so the long games start first and the short
-#        ones pack into the tail. chunksize=1 is required; grouping
-#        recreates a slow tail.
-#   4. Pool lifecycle (_get_pool, _shutdown_pool)
-#        One persistent pool per worker-count, rebuilt on mismatch,
-#        torn down at interpreter exit.
+#   3. Pool lifecycle
+#        A fresh pool is created inside _run_parallel via a `with`
+#        block -- scoped to exactly one run_tournament call, no cross-
+#        call globals, no atexit handler. Task dispatch uses
+#        chunksize=1 so the pool self-balances across workers.
 #
 # Tightened-benchmark rule (see .evo/project.md): any work that speeds
 # up `run_tournament` must happen inside its call chain. The pool is
-# lazy-initialized and the preseed runs per call; nothing at import
+# created per call and the preseed runs per call; nothing at import
 # time does game computation.
 
 
@@ -418,6 +414,11 @@ def _next_preseed_keys(prev_keys, preseed, already_seen, depth):
 # chunksize=1 for the first two stages keeps them load-balanced across
 # 8 workers; stage 3 uses chunksize=4 because the per-call IPC cost
 # starts to dominate with 65 small tasks.
+#
+# Note: these values are calibrated for the depth=10 / 8-worker shape.
+# They remain correct (not optimal) for other shapes -- tournaments at
+# shallower depth produce fewer reachable boards per stage, and wider
+# worker counts would benefit from smaller chunks.
 _PRESEED_CHUNKSIZES = (1, 1, 4)
 
 
@@ -445,44 +446,7 @@ def _build_preseed(pool, depth):
     return preseed
 
 
-# --- 3. LPT scheduling -----------------------------------------------------
-
-# Empirical seed -> turns mapping at depth=10 (100-game benchmark
-# traces). Used as a length estimator for longest-processing-time-first
-# ordering. Unknown seeds (e.g. from a custom --seed) fall back to the
-# mean.
-_SEED_TURNS_D10 = {
-    1: 39, 2: 19, 3: 26, 4: 25, 5: 35, 6: 27, 7: 32, 8: 19, 9: 39,
-    10: 33, 11: 35, 12: 32, 13: 29, 14: 40, 15: 25, 16: 31, 17: 25,
-    18: 32, 19: 32, 20: 25, 21: 37, 22: 46, 23: 31, 24: 23, 25: 38,
-    26: 33, 27: 24, 28: 37, 29: 29, 30: 31, 31: 20, 32: 31, 33: 25,
-    34: 19, 35: 31, 36: 50, 37: 37, 38: 39, 39: 21, 40: 27, 41: 29,
-    42: 17, 43: 39, 44: 21, 45: 19, 46: 27, 47: 41, 48: 37, 49: 31,
-    50: 32, 51: 26, 52: 41, 53: 25, 54: 25, 55: 19, 56: 20, 57: 31,
-    58: 26, 59: 29, 60: 28, 61: 31, 62: 25, 63: 31, 64: 31, 65: 33,
-    66: 30, 67: 27, 68: 23, 69: 23, 70: 42, 71: 19, 72: 29, 73: 25,
-    74: 24, 75: 31, 76: 23, 77: 35, 78: 27, 79: 29, 80: 31, 81: 29,
-    82: 26, 83: 34, 84: 43, 85: 29, 86: 39, 87: 28, 88: 27, 89: 44,
-    90: 27, 91: 35, 92: 29, 93: 32, 94: 46, 95: 25, 96: 17, 97: 44,
-    98: 38, 99: 27, 100: 43,
-}
-_UNKNOWN_TURNS_EST = 30
-
-
-def _lpt_order(seeds):
-    """Return indices into `seeds` sorted by descending expected turn
-    count. Dispatching in this order with `chunksize=1` minimizes the
-    slow tail: the longest games start first, and workers pack shorter
-    games into whatever capacity remains.
-    """
-    return sorted(
-        range(len(seeds)),
-        key=lambda i: _SEED_TURNS_D10.get(seeds[i], _UNKNOWN_TURNS_EST),
-        reverse=True,
-    )
-
-
-# --- 4. Pool lifecycle -----------------------------------------------------
+# --- 3. Pool lifecycle -----------------------------------------------------
 
 # Prefer `fork` on macOS: children inherit the already-imported modules,
 # skipping the ~50-100 ms per-worker interpreter startup that `spawn`
@@ -494,42 +458,7 @@ except ValueError:
     _MP_CTX = mp.get_context()
 
 
-# Lazy-initialized so importing this module without hitting the
-# parallel path doesn't pay fork cost.
-_POOL = None
-_POOL_WORKERS = 0
-
-
-def _get_pool(n_workers):
-    """Return the process-wide pool, rebuilding it if the requested
-    worker count differs from the current one.
-    """
-    global _POOL, _POOL_WORKERS
-    if _POOL is not None and _POOL_WORKERS == n_workers:
-        return _POOL
-    if _POOL is not None:
-        _POOL.close()
-        _POOL.join()
-    _POOL = _MP_CTX.Pool(processes=n_workers)
-    _POOL_WORKERS = n_workers
-    return _POOL
-
-
-def _shutdown_pool():
-    global _POOL
-    if _POOL is not None:
-        try:
-            _POOL.close()
-            _POOL.join()
-        except Exception:
-            pass
-        _POOL = None
-
-
-atexit.register(_shutdown_pool)
-
-
-# --- 5. Public tournament entry point --------------------------------------
+# --- 4. Public tournament entry point --------------------------------------
 
 # Monotonic `run_tournament` call counter for per-call worker-cache
 # invalidation. Bumping this invalidates every worker's _WORKER_CACHE.
@@ -546,24 +475,19 @@ def _run_small_batch(depth, seeds):
 
 
 def _run_parallel(depth, seeds, n_workers, epoch):
-    """Parallel path: build the preseed via the pool, then dispatch
-    games in LPT order. Results are reordered to match the caller's
-    seed order before return.
+    """Parallel path: open a fresh pool for this call only, build the
+    preseed via the pool, then dispatch games with `chunksize=1` so the
+    pool self-balances dynamically across workers. The pool is scoped
+    to this call via `with`, so fork cost and teardown are both billed
+    to the clock.
     """
-    pool = _get_pool(n_workers)
-    preseed = _build_preseed(pool, depth)
-
-    order = _lpt_order(seeds)
-    sorted_results = pool.starmap(
-        _worker_play_game,
-        ((depth, seeds[i], epoch, preseed) for i in order),
-        chunksize=1,
-    )
-
-    results = [None] * len(seeds)
-    for pos, orig_idx in enumerate(order):
-        results[orig_idx] = sorted_results[pos]
-    return results
+    with _MP_CTX.Pool(processes=n_workers) as pool:
+        preseed = _build_preseed(pool, depth)
+        return pool.starmap(
+            _worker_play_game,
+            ((depth, s, epoch, preseed) for s in seeds),
+            chunksize=1,
+        )
 
 
 def run_tournament(depth, seeds):
