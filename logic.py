@@ -117,18 +117,3 @@ def evaluate(board, max_player):
         my_mancala = board[get_mancala(max_player)]
         opp_mancala = board[get_mancala(opponent(max_player))]
         return my_mancala - opp_mancala
-
-
-def evaluate_total(board, max_player):
-    # Custom utility function: Compare all stone, pit + mancala
-    if is_game_over(board):
-        p1_score, p2_score = final_score(board)
-        if max_player == 1:
-            return p1_score - p2_score
-        return p2_score - p1_score
-    else:
-        my_pits = get_pits(max_player)
-        opp_pits = get_pits(opponent(max_player))
-        my_total = board[get_mancala(max_player)] + sum(board[i] for i in my_pits)
-        opp_total = board[get_mancala(opponent(max_player))] + sum(board[i] for i in opp_pits)
-        return my_total - opp_total

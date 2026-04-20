@@ -292,8 +292,8 @@ def _bind_eval(eval_fn, max_player):
 
 def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     """Return the best move for `player` via alpha-beta minimax to
-    `max_depth` plies. The returned move is equivalent to the textbook
-    alpha-beta in `minimax_player`; only the runtime is optimized.
+    `max_depth` plies. The returned move is equivalent to textbook
+    alpha-beta; only the runtime is optimized.
 
     See the module docstring for the dispatch structure and specialization
     strategy. `logic.py` is the source of truth for game rules; primitives
