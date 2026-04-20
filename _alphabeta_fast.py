@@ -170,1110 +170,512 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
 
     # ----- Hot helpers (one of two specializations; both pairs below) -----
 
-    if _eval_is_default:
-        # ============ DEFAULT-EVAL SPECIALIZED PAIR ============
-        # eval_fn is logic.evaluate, so every `if _eval_is_default:` branch
-        # in the search body is resolved to the True arm: inline 6-term
-        # pit sums and inline mancala-diff at every eval site. No calls to
-        # the `_fast_eval` shim from the hot path.
-        def max_value(board, current_player, depth, alpha, beta,
-                      _get_valid_moves=get_valid_moves,
-                      _apply_move=apply_move,
-                      _is_p1_max=_is_p1_max,
-                      _max_depth=max_depth,
-                      _NEG_INF=NEG_INF,
-                      _INF=INF,
-                      _fast_eval=_fast_eval,
-                      _my_pits_start=_mx_pits_start,
-                      _my_pits_end=_mx_pits_end,
-                      _my_mancala=_mx_mancala,
-                      _opp_mancala=_mx_opp_mancala,
-                      _opp_pits_end=_mx_opp_pits_end,
-                      _gc_pits_start=_mn_pits_start,
-                      _gc_pits_end=_mn_pits_end,
-                      _gc_mancala=_mn_mancala,
-                      _gc_opp_mancala=_mn_opp_mancala,
-                      _gc_opp_pits_end=_mn_opp_pits_end,
-                      _next_player=_max_next_player,
-                      _min_value=None):
-            """Default-eval MAX helper. Returns the maximin value of `board`.
-
-            All globals used on the hot path are captured as default args
-            so every lookup is a LOAD_FAST. `_min_value` is patched in via
-            `__defaults__` after both helpers are defined (see below).
-
-            Body structure (by dispatch order):
-
-              [A] depth exhausted        -> return _fast_eval(board)
-              [B] game over              -> inline final-score diff
-              [C] deep ordered           (next_depth + 2 <  max_depth)
-              [D] GGP ordered (*)        (next_depth + 2 == max_depth)
-              [E] leaf-parent fallback   (next_depth >= max_depth)
-              [F] grandparent inline     (next_depth + 1 >= max_depth)
-              [G] natural-order fallback (otherwise)
-
-            (*) Great-grandparent branch: after sorting siblings, inline
-                two more plies of sow/capture/undo on a mutable `buf` list.
-                The inner loops mirror `logic.apply_move` and must track
-                alpha/beta cutoffs through both levels. This branch is
-                max-only -- by min/max alternation, the matching min-side
-                depth is reached via this same branch one frame up.
-            """
-            # [A] Leaf -- depth exhausted.
-            if depth >= _max_depth:
-                return _fast_eval(board)
-
-            # [B] Terminal -- inline game-over check + final-score diff.
-            _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
-            _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
-            if _p1 == 0 or _p2 == 0:
-                if _is_p1_max:
-                    return (board[6] + _p1) - (board[13] + _p2)
-                return (board[13] + _p2) - (board[6] + _p1)
-
-            value = _NEG_INF
-            next_depth = depth + 1
-            actions = _get_valid_moves(board, current_player)
-
-            # [C] Deep ordered: score children, sort by eval, recurse normally.
-            if next_depth + 2 < _max_depth and len(actions) > 1:
-                scored = []
-                for action in actions:
-                    new_board, _np = _apply_move(board, current_player, action)
-                    scored.append((_fast_eval(new_board), new_board))
-                scored.sort(key=_first, reverse=True)
-                for _score, new_board in scored:
-                    child = _min_value(new_board, _next_player, next_depth, alpha, beta)
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            # [D] GGP ordered: two plies above the leaves. Sort children
-            # by eval, then for each sorted child inline the grandchild
-            # layer (MIN) and leaf layer (eval) directly on `buf` via
-            # make/unmake -- two fewer Python frames per sibling.
-            elif next_depth + 2 == _max_depth and len(actions) > 1:
-                scored = []
-                for action in actions:
-                    new_board, _np = _apply_move(board, current_player, action)
-                    scored.append((_fast_eval(new_board), new_board))
-                scored.sort(key=_first, reverse=True)
-                for _score, new_board in scored:
-                    mp1 = new_board[0] + new_board[1] + new_board[2] + new_board[3] + new_board[4] + new_board[5]
-                    mp2 = new_board[7] + new_board[8] + new_board[9] + new_board[10] + new_board[11] + new_board[12]
-                    if mp1 == 0 or mp2 == 0:
-                        if _is_p1_max:
-                            child = (new_board[6] + mp1) - (new_board[13] + mp2)
-                        else:
-                            child = (new_board[13] + mp2) - (new_board[6] + mp1)
-                    else:
-                        buf = list(new_board)
-                        sub_value = _INF
-                        sub_beta = beta
-                        for gc_pit in range(1, 7):
-                            gc_board_pos = _gc_pits_start + gc_pit - 1
-                            gc_stones = buf[gc_board_pos]
-                            if gc_stones == 0:
-                                continue
-                            buf[gc_board_pos] = 0
-                            gc_pos = gc_board_pos
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
+    # ----- Unified hot helpers (works for both default and custom eval) ----
+    # Every eval site calls `_fast_eval(board)`. When eval_fn is the default
+    # `logic.evaluate`, `_fast_eval` is the specialized 1-arg `_fast_eval_p1`
+    # or `_fast_eval_p2` picked above -- a direct function call with no
+    # extra wrapping. When eval_fn is custom, `_fast_eval` is the thin shim
+    # that binds max_player into the user's eval_fn. Same helper bodies
+    # serve both paths.
+    def max_value(board, current_player, depth, alpha, beta,
+                  _get_valid_moves=get_valid_moves,
+                  _apply_move=apply_move,
+                  _max_depth=max_depth,
+                  _NEG_INF=NEG_INF,
+                  _INF=INF,
+                  _fast_eval=_fast_eval,
+                  _my_pits_start=_mx_pits_start,
+                  _my_pits_end=_mx_pits_end,
+                  _my_mancala=_mx_mancala,
+                  _opp_mancala=_mx_opp_mancala,
+                  _opp_pits_end=_mx_opp_pits_end,
+                  _gc_pits_start=_mn_pits_start,
+                  _gc_pits_end=_mn_pits_end,
+                  _gc_mancala=_mn_mancala,
+                  _gc_opp_mancala=_mn_opp_mancala,
+                  _gc_opp_pits_end=_mn_opp_pits_end,
+                  _next_player=_max_next_player,
+                  _min_value=None):
+        """Custom-eval MAX helper. Same branch shape as the default
+        variant ([A]-[G] per the module docstring), but every eval
+        site goes through `_fast_eval(board)` -- the shim defined in
+        `alphabeta_player`'s setup -- instead of inlining arithmetic.
+        No `_is_p1_max` argument because the shim bakes `max_player` in.
+        """
+        # [A] Leaf.
+        if depth >= _max_depth:
+            return _fast_eval(board)
+        # [B] Terminal.
+        _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
+        _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
+        if _p1 == 0 or _p2 == 0:
+            return _fast_eval(board)
+        value = _NEG_INF
+        next_depth = depth + 1
+        actions = _get_valid_moves(board, current_player)
+        # [C] Deep ordered.
+        if next_depth + 2 < _max_depth and len(actions) > 1:
+            scored = []
+            for action in actions:
+                new_board, _np = _apply_move(board, current_player, action)
+                scored.append((_fast_eval(new_board), new_board))
+            scored.sort(key=_first, reverse=True)
+            for _score, new_board in scored:
+                child = _min_value(new_board, _next_player, next_depth, alpha, beta)
+                if child > value:
+                    if child >= beta:
+                        return child
+                    value = child
+                    if child > alpha:
+                        alpha = child
+        # [D] GGP ordered (custom-eval variant). Same structure as the
+        # default-eval [D] branch; every eval site uses the shim.
+        elif next_depth + 2 == _max_depth and len(actions) > 1:
+            scored = []
+            for action in actions:
+                new_board, _np = _apply_move(board, current_player, action)
+                scored.append((_fast_eval(new_board), new_board))
+            scored.sort(key=_first, reverse=True)
+            for _score, new_board in scored:
+                mp1 = new_board[0] + new_board[1] + new_board[2] + new_board[3] + new_board[4] + new_board[5]
+                mp2 = new_board[7] + new_board[8] + new_board[9] + new_board[10] + new_board[11] + new_board[12]
+                if mp1 == 0 or mp2 == 0:
+                    child = _fast_eval(new_board)
+                else:
+                    buf = list(new_board)
+                    sub_value = _INF
+                    sub_beta = beta
+                    for gc_pit in range(1, 7):
+                        gc_board_pos = _gc_pits_start + gc_pit - 1
+                        gc_stones = buf[gc_board_pos]
+                        if gc_stones == 0:
+                            continue
+                        buf[gc_board_pos] = 0
+                        gc_pos = gc_board_pos
+                        gc_rem = gc_stones
+                        while gc_rem > 0:
+                            gc_pos += 1
+                            if gc_pos == _gc_opp_mancala:
                                 gc_pos += 1
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos += 1
-                                if gc_pos >= 14:
-                                    gc_pos = 0
-                                buf[gc_pos] += 1
-                                gc_rem -= 1
-                            gc_captured = False
-                            gc_opposite_pos = -1
-                            gc_opponent_stones = 0
-                            if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                                gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
-                                gc_opponent_stones = buf[gc_opposite_pos]
-                                if gc_opponent_stones > 0:
-                                    buf[_gc_mancala] += 1 + gc_opponent_stones
-                                    buf[gc_pos] = 0
-                                    buf[gc_opposite_pos] = 0
-                                    gc_captured = True
+                            if gc_pos >= 14:
+                                gc_pos = 0
+                            buf[gc_pos] += 1
+                            gc_rem -= 1
+                        gc_captured = False
+                        gc_opposite_pos = -1
+                        gc_opponent_stones = 0
+                        if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
+                            gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
+                            gc_opponent_stones = buf[gc_opposite_pos]
+                            if gc_opponent_stones > 0:
+                                buf[_gc_mancala] += 1 + gc_opponent_stones
+                                buf[gc_pos] = 0
+                                buf[gc_opposite_pos] = 0
+                                gc_captured = True
 
-                            gcp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                            gcp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                            if gcp1 == 0 or gcp2 == 0:
-                                if _is_p1_max:
-                                    gc_child = (buf[6] + gcp1) - (buf[13] + gcp2)
-                                else:
-                                    gc_child = (buf[13] + gcp2) - (buf[6] + gcp1)
-                            else:
-                                gg_value = _NEG_INF
-                                for ggc_pit in range(1, 7):
-                                    ggc_board_pos = _my_pits_start + ggc_pit - 1
-                                    ggc_stones = buf[ggc_board_pos]
-                                    if ggc_stones == 0:
-                                        continue
-                                    buf[ggc_board_pos] = 0
-                                    ggc_pos = ggc_board_pos
-                                    ggc_rem = ggc_stones
-                                    while ggc_rem > 0:
+                        gcp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
+                        gcp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
+                        if gcp1 == 0 or gcp2 == 0:
+                            gc_child = _fast_eval(buf)
+                        else:
+                            gg_value = _NEG_INF
+                            for ggc_pit in range(1, 7):
+                                ggc_board_pos = _my_pits_start + ggc_pit - 1
+                                ggc_stones = buf[ggc_board_pos]
+                                if ggc_stones == 0:
+                                    continue
+                                buf[ggc_board_pos] = 0
+                                ggc_pos = ggc_board_pos
+                                ggc_rem = ggc_stones
+                                while ggc_rem > 0:
+                                    ggc_pos += 1
+                                    if ggc_pos == _opp_mancala:
                                         ggc_pos += 1
-                                        if ggc_pos == _opp_mancala:
-                                            ggc_pos += 1
-                                        if ggc_pos >= 14:
-                                            ggc_pos = 0
-                                        buf[ggc_pos] += 1
-                                        ggc_rem -= 1
-                                    ggc_captured = False
-                                    ggc_opposite_pos = -1
-                                    ggc_opponent_stones = 0
-                                    if _my_pits_start <= ggc_pos <= _my_pits_end and buf[ggc_pos] == 1:
-                                        ggc_opposite_pos = _opp_pits_end - (ggc_pos - _my_pits_start)
-                                        ggc_opponent_stones = buf[ggc_opposite_pos]
-                                        if ggc_opponent_stones > 0:
-                                            buf[_my_mancala] += 1 + ggc_opponent_stones
-                                            buf[ggc_pos] = 0
-                                            buf[ggc_opposite_pos] = 0
-                                            ggc_captured = True
+                                    if ggc_pos >= 14:
+                                        ggc_pos = 0
+                                    buf[ggc_pos] += 1
+                                    ggc_rem -= 1
+                                ggc_captured = False
+                                ggc_opposite_pos = -1
+                                ggc_opponent_stones = 0
+                                if _my_pits_start <= ggc_pos <= _my_pits_end and buf[ggc_pos] == 1:
+                                    ggc_opposite_pos = _opp_pits_end - (ggc_pos - _my_pits_start)
+                                    ggc_opponent_stones = buf[ggc_opposite_pos]
+                                    if ggc_opponent_stones > 0:
+                                        buf[_my_mancala] += 1 + ggc_opponent_stones
+                                        buf[ggc_pos] = 0
+                                        buf[ggc_opposite_pos] = 0
+                                        ggc_captured = True
 
-                                    lp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                                    lp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                                    if lp1 == 0 or lp2 == 0:
-                                        if _is_p1_max:
-                                            leaf_val = (buf[6] + lp1) - (buf[13] + lp2)
-                                        else:
-                                            leaf_val = (buf[13] + lp2) - (buf[6] + lp1)
-                                    else:
-                                        if _is_p1_max:
-                                            leaf_val = buf[6] - buf[13]
-                                        else:
-                                            leaf_val = buf[13] - buf[6]
+                                leaf_val = _fast_eval(buf)
 
-                                    if ggc_captured:
-                                        buf[ggc_opposite_pos] = ggc_opponent_stones
-                                        buf[ggc_pos] = 1
-                                        buf[_my_mancala] -= 1 + ggc_opponent_stones
-                                    ggc_rem = ggc_stones
-                                    while ggc_rem > 0:
-                                        buf[ggc_pos] -= 1
+                                if ggc_captured:
+                                    buf[ggc_opposite_pos] = ggc_opponent_stones
+                                    buf[ggc_pos] = 1
+                                    buf[_my_mancala] -= 1 + ggc_opponent_stones
+                                ggc_rem = ggc_stones
+                                while ggc_rem > 0:
+                                    buf[ggc_pos] -= 1
+                                    ggc_pos -= 1
+                                    if ggc_pos < 0:
+                                        ggc_pos = 13
+                                    if ggc_pos == _opp_mancala:
                                         ggc_pos -= 1
-                                        if ggc_pos < 0:
-                                            ggc_pos = 13
-                                        if ggc_pos == _opp_mancala:
-                                            ggc_pos -= 1
-                                        ggc_rem -= 1
-                                    buf[ggc_board_pos] = ggc_stones
+                                    ggc_rem -= 1
+                                buf[ggc_board_pos] = ggc_stones
 
-                                    if leaf_val > gg_value:
-                                        if leaf_val >= sub_beta:
-                                            gg_value = leaf_val
-                                            break
+                                if leaf_val > gg_value:
+                                    if leaf_val >= sub_beta:
                                         gg_value = leaf_val
-                                gc_child = gg_value
+                                        break
+                                    gg_value = leaf_val
+                            gc_child = gg_value
 
-                            if gc_captured:
-                                buf[gc_opposite_pos] = gc_opponent_stones
-                                buf[gc_pos] = 1
-                                buf[_gc_mancala] -= 1 + gc_opponent_stones
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                buf[gc_pos] -= 1
+                        if gc_captured:
+                            buf[gc_opposite_pos] = gc_opponent_stones
+                            buf[gc_pos] = 1
+                            buf[_gc_mancala] -= 1 + gc_opponent_stones
+                        gc_rem = gc_stones
+                        while gc_rem > 0:
+                            buf[gc_pos] -= 1
+                            gc_pos -= 1
+                            if gc_pos < 0:
+                                gc_pos = 13
+                            if gc_pos == _gc_opp_mancala:
                                 gc_pos -= 1
-                                if gc_pos < 0:
-                                    gc_pos = 13
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos -= 1
-                                gc_rem -= 1
-                            buf[gc_board_pos] = gc_stones
+                            gc_rem -= 1
+                        buf[gc_board_pos] = gc_stones
 
-                            if gc_child < sub_value:
-                                if gc_child <= alpha:
-                                    sub_value = gc_child
-                                    break
+                        if gc_child < sub_value:
+                            if gc_child <= alpha:
                                 sub_value = gc_child
-                                if gc_child < sub_beta:
-                                    sub_beta = gc_child
-                        child = sub_value
+                                break
+                            sub_value = gc_child
+                            if gc_child < sub_beta:
+                                sub_beta = gc_child
+                    child = sub_value
 
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            # [E] Leaf-parent fallback: children are leaves. Mostly dead
-            # during the d7 benchmark (GGP-ordered catches the len>1 case);
-            # live at low-depth correctness gates.
-            elif next_depth >= _max_depth:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _min_value(new_board, next_player, next_depth, alpha, beta)
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            # [F] Grandparent inline (no outer ordering): one ply from the
-            # leaves, len<=1 or ordering skipped. Inline the grandchild
-            # layer directly on `buf` via make/unmake.
-            elif next_depth + 1 >= _max_depth:
-                buf = list(board)
-                for pit in range(1, 7):
-                    board_pos = _my_pits_start + pit - 1
-                    stones = buf[board_pos]
-                    if stones == 0:
-                        continue
-                    buf[board_pos] = 0
-                    pos = board_pos
-                    rem = stones
-                    while rem > 0:
+                if child > value:
+                    if child >= beta:
+                        return child
+                    value = child
+                    if child > alpha:
+                        alpha = child
+        # [E] Leaf-parent fallback: children are leaves. Mostly dead
+        # during the d7 benchmark (GGP-ordered catches the len>1 case);
+        # live at low-depth correctness gates.
+        elif next_depth >= _max_depth:
+            for action in actions:
+                new_board, next_player = _apply_move(board, current_player, action)
+                child = _min_value(new_board, next_player, next_depth, alpha, beta)
+                if child > value:
+                    if child >= beta:
+                        return child
+                    value = child
+                    if child > alpha:
+                        alpha = child
+        # [F] Grandparent inline (no outer ordering): one ply from the
+        # leaves, len<=1 or ordering skipped. Inline the grandchild
+        # layer directly on `buf` via make/unmake.
+        elif next_depth + 1 >= _max_depth:
+            buf = list(board)
+            for pit in range(1, 7):
+                board_pos = _my_pits_start + pit - 1
+                stones = buf[board_pos]
+                if stones == 0:
+                    continue
+                buf[board_pos] = 0
+                pos = board_pos
+                rem = stones
+                while rem > 0:
+                    pos += 1
+                    if pos == _opp_mancala:
                         pos += 1
-                        if pos == _opp_mancala:
-                            pos += 1
-                        if pos >= 14:
-                            pos = 0
-                        buf[pos] += 1
-                        rem -= 1
-                    captured = False
-                    opposite_pos = -1
-                    opponent_stones = 0
-                    if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
-                        opposite_pos = _opp_pits_end - (pos - _my_pits_start)
-                        opponent_stones = buf[opposite_pos]
-                        if opponent_stones > 0:
-                            buf[_my_mancala] += 1 + opponent_stones
-                            buf[pos] = 0
-                            buf[opposite_pos] = 0
-                            captured = True
+                    if pos >= 14:
+                        pos = 0
+                    buf[pos] += 1
+                    rem -= 1
+                captured = False
+                opposite_pos = -1
+                opponent_stones = 0
+                if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
+                    opposite_pos = _opp_pits_end - (pos - _my_pits_start)
+                    opponent_stones = buf[opposite_pos]
+                    if opponent_stones > 0:
+                        buf[_my_mancala] += 1 + opponent_stones
+                        buf[pos] = 0
+                        buf[opposite_pos] = 0
+                        captured = True
 
-                    p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                    p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                    if p1_sum == 0 or p2_sum == 0:
-                        if _is_p1_max:
-                            child = (buf[6] + p1_sum) - (buf[13] + p2_sum)
-                        else:
-                            child = (buf[13] + p2_sum) - (buf[6] + p1_sum)
-                    else:
-                        sub_value = _INF
-                        for gc_pit in range(1, 7):
-                            gc_board_pos = _gc_pits_start + gc_pit - 1
-                            gc_stones = buf[gc_board_pos]
-                            if gc_stones == 0:
-                                continue
-                            buf[gc_board_pos] = 0
-                            gc_pos = gc_board_pos
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
+                p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
+                p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
+                if p1_sum == 0 or p2_sum == 0:
+                    child = _fast_eval(buf)
+                else:
+                    sub_value = _INF
+                    for gc_pit in range(1, 7):
+                        gc_board_pos = _gc_pits_start + gc_pit - 1
+                        gc_stones = buf[gc_board_pos]
+                        if gc_stones == 0:
+                            continue
+                        buf[gc_board_pos] = 0
+                        gc_pos = gc_board_pos
+                        gc_rem = gc_stones
+                        while gc_rem > 0:
+                            gc_pos += 1
+                            if gc_pos == _gc_opp_mancala:
                                 gc_pos += 1
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos += 1
-                                if gc_pos >= 14:
-                                    gc_pos = 0
-                                buf[gc_pos] += 1
-                                gc_rem -= 1
-                            gc_captured = False
-                            gc_opposite_pos = -1
-                            gc_opponent_stones = 0
-                            if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                                gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
-                                gc_opponent_stones = buf[gc_opposite_pos]
-                                if gc_opponent_stones > 0:
-                                    buf[_gc_mancala] += 1 + gc_opponent_stones
-                                    buf[gc_pos] = 0
-                                    buf[gc_opposite_pos] = 0
-                                    gc_captured = True
-                            _gp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                            _gp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                            if _gp1 == 0 or _gp2 == 0:
-                                if _is_p1_max:
-                                    gc_val = (buf[6] + _gp1) - (buf[13] + _gp2)
-                                else:
-                                    gc_val = (buf[13] + _gp2) - (buf[6] + _gp1)
-                            else:
-                                if _is_p1_max:
-                                    gc_val = buf[6] - buf[13]
-                                else:
-                                    gc_val = buf[13] - buf[6]
-                            if gc_captured:
-                                buf[gc_opposite_pos] = gc_opponent_stones
-                                buf[gc_pos] = 1
-                                buf[_gc_mancala] -= 1 + gc_opponent_stones
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                buf[gc_pos] -= 1
+                            if gc_pos >= 14:
+                                gc_pos = 0
+                            buf[gc_pos] += 1
+                            gc_rem -= 1
+                        gc_captured = False
+                        gc_opposite_pos = -1
+                        gc_opponent_stones = 0
+                        if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
+                            gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
+                            gc_opponent_stones = buf[gc_opposite_pos]
+                            if gc_opponent_stones > 0:
+                                buf[_gc_mancala] += 1 + gc_opponent_stones
+                                buf[gc_pos] = 0
+                                buf[gc_opposite_pos] = 0
+                                gc_captured = True
+                        gc_val = _fast_eval(buf)
+                        if gc_captured:
+                            buf[gc_opposite_pos] = gc_opponent_stones
+                            buf[gc_pos] = 1
+                            buf[_gc_mancala] -= 1 + gc_opponent_stones
+                        gc_rem = gc_stones
+                        while gc_rem > 0:
+                            buf[gc_pos] -= 1
+                            gc_pos -= 1
+                            if gc_pos < 0:
+                                gc_pos = 13
+                            if gc_pos == _gc_opp_mancala:
                                 gc_pos -= 1
-                                if gc_pos < 0:
-                                    gc_pos = 13
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos -= 1
-                                gc_rem -= 1
-                            buf[gc_board_pos] = gc_stones
-                            if gc_val < sub_value:
-                                if gc_val <= alpha:
-                                    sub_value = gc_val
-                                    break
+                            gc_rem -= 1
+                        buf[gc_board_pos] = gc_stones
+                        if gc_val < sub_value:
+                            if gc_val <= alpha:
                                 sub_value = gc_val
-                        child = sub_value
+                                break
+                            sub_value = gc_val
+                    child = sub_value
 
-                    if captured:
-                        buf[opposite_pos] = opponent_stones
-                        buf[pos] = 1
-                        buf[_my_mancala] -= 1 + opponent_stones
-                    rem = stones
-                    while rem > 0:
-                        buf[pos] -= 1
+                if captured:
+                    buf[opposite_pos] = opponent_stones
+                    buf[pos] = 1
+                    buf[_my_mancala] -= 1 + opponent_stones
+                rem = stones
+                while rem > 0:
+                    buf[pos] -= 1
+                    pos -= 1
+                    if pos < 0:
+                        pos = 13
+                    if pos == _opp_mancala:
                         pos -= 1
-                        if pos < 0:
-                            pos = 13
-                        if pos == _opp_mancala:
-                            pos -= 1
-                        rem -= 1
-                    buf[board_pos] = stones
+                    rem -= 1
+                buf[board_pos] = stones
 
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            else:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _min_value(new_board, next_player, next_depth, alpha, beta)
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            return value
+                if child > value:
+                    if child >= beta:
+                        return child
+                    value = child
+                    if child > alpha:
+                        alpha = child
+        else:
+            for action in actions:
+                new_board, next_player = _apply_move(board, current_player, action)
+                child = _min_value(new_board, next_player, next_depth, alpha, beta)
+                if child > value:
+                    if child >= beta:
+                        return child
+                    value = child
+                    if child > alpha:
+                        alpha = child
+        return value
 
-        def min_value(board, current_player, depth, alpha, beta,
-                      _get_valid_moves=get_valid_moves,
-                      _apply_move=apply_move,
-                      _is_p1_max=_is_p1_max,
-                      _max_depth=max_depth,
-                      _INF=INF,
-                      _NEG_INF=NEG_INF,
-                      _fast_eval=_fast_eval,
-                      _my_pits_start=_mn_pits_start,
-                      _my_pits_end=_mn_pits_end,
-                      _my_mancala=_mn_mancala,
-                      _opp_mancala=_mn_opp_mancala,
-                      _opp_pits_end=_mn_opp_pits_end,
-                      _gc_pits_start=_mx_pits_start,
-                      _gc_pits_end=_mx_pits_end,
-                      _gc_mancala=_mx_mancala,
-                      _gc_opp_mancala=_mx_opp_mancala,
-                      _gc_opp_pits_end=_mx_opp_pits_end,
-                      _next_player=_min_next_player,
-                      _max_value=None):
-            """Default-eval MIN helper. Mirror of the MAX helper, with
-            cutoff sense flipped (alpha/beta roles swap, `>`/`<` flip, sort
-            ascending instead of descending).
-
-            Branches (by dispatch order):
-
-              [A] depth exhausted        -> return _fast_eval(board)
-              [B] game over              -> inline final-score diff
-              [C] deep ordered           (next_depth + 1 <  max_depth)
-              [E] leaf-parent fallback   (next_depth >= max_depth)
-              [F] grandparent inline     (next_depth + 1 >= max_depth)
-              [G] natural-order fallback (otherwise)
-
-            No [D] GGP-ordered branch: by min/max alternation at depth 7
-            the min-side depth where [D] would fire is unreachable -- the
-            enclosing max frame's [D] branch inlines through it. Retained
-            asymmetry with MAX is intentional, not oversight.
-            """
-            # [A] Leaf.
-            if depth >= _max_depth:
-                return _fast_eval(board)
-
-            # [B] Terminal.
-            _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
-            _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
-            if _p1 == 0 or _p2 == 0:
-                if _is_p1_max:
-                    return (board[6] + _p1) - (board[13] + _p2)
-                return (board[13] + _p2) - (board[6] + _p1)
-
-            value = _INF
-            next_depth = depth + 1
-            actions = _get_valid_moves(board, current_player)
-
-            # [C] Deep ordered.
-            if next_depth + 1 < _max_depth and len(actions) > 1:
-                scored = []
-                for action in actions:
-                    new_board, _np = _apply_move(board, current_player, action)
-                    scored.append((_fast_eval(new_board), new_board))
-                scored.sort(key=_first)
-                for _score, new_board in scored:
-                    child = _max_value(new_board, _next_player, next_depth, alpha, beta)
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            elif next_depth >= _max_depth:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _max_value(new_board, next_player, next_depth, alpha, beta)
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            elif next_depth + 1 >= _max_depth:
-                buf = list(board)
-                for pit in range(1, 7):
-                    board_pos = _my_pits_start + pit - 1
-                    stones = buf[board_pos]
-                    if stones == 0:
-                        continue
-                    buf[board_pos] = 0
-                    pos = board_pos
-                    rem = stones
-                    while rem > 0:
+    def min_value(board, current_player, depth, alpha, beta,
+                  _get_valid_moves=get_valid_moves,
+                  _apply_move=apply_move,
+                  _max_depth=max_depth,
+                  _INF=INF,
+                  _NEG_INF=NEG_INF,
+                  _fast_eval=_fast_eval,
+                  _my_pits_start=_mn_pits_start,
+                  _my_pits_end=_mn_pits_end,
+                  _my_mancala=_mn_mancala,
+                  _opp_mancala=_mn_opp_mancala,
+                  _opp_pits_end=_mn_opp_pits_end,
+                  _gc_pits_start=_mx_pits_start,
+                  _gc_pits_end=_mx_pits_end,
+                  _gc_mancala=_mx_mancala,
+                  _gc_opp_mancala=_mx_opp_mancala,
+                  _gc_opp_pits_end=_mx_opp_pits_end,
+                  _next_player=_min_next_player,
+                  _max_value=None):
+        """Custom-eval MIN helper. Mirror of the custom MAX helper
+        with cutoff sense flipped. No [D] GGP-ordered branch; see the
+        default-variant MIN docstring for the reason.
+        """
+        # [A] Leaf.
+        if depth >= _max_depth:
+            return _fast_eval(board)
+        # [B] Terminal.
+        _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
+        _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
+        if _p1 == 0 or _p2 == 0:
+            return _fast_eval(board)
+        value = _INF
+        next_depth = depth + 1
+        actions = _get_valid_moves(board, current_player)
+        # [C] Deep ordered.
+        if next_depth + 1 < _max_depth and len(actions) > 1:
+            scored = []
+            for action in actions:
+                new_board, _np = _apply_move(board, current_player, action)
+                scored.append((_fast_eval(new_board), new_board))
+            scored.sort(key=_first)
+            for _score, new_board in scored:
+                child = _max_value(new_board, _next_player, next_depth, alpha, beta)
+                if child < value:
+                    if child <= alpha:
+                        return child
+                    value = child
+                    if child < beta:
+                        beta = child
+        elif next_depth >= _max_depth:
+            for action in actions:
+                new_board, next_player = _apply_move(board, current_player, action)
+                child = _max_value(new_board, next_player, next_depth, alpha, beta)
+                if child < value:
+                    if child <= alpha:
+                        return child
+                    value = child
+                    if child < beta:
+                        beta = child
+        elif next_depth + 1 >= _max_depth:
+            buf = list(board)
+            for pit in range(1, 7):
+                board_pos = _my_pits_start + pit - 1
+                stones = buf[board_pos]
+                if stones == 0:
+                    continue
+                buf[board_pos] = 0
+                pos = board_pos
+                rem = stones
+                while rem > 0:
+                    pos += 1
+                    if pos == _opp_mancala:
                         pos += 1
-                        if pos == _opp_mancala:
-                            pos += 1
-                        if pos >= 14:
-                            pos = 0
-                        buf[pos] += 1
-                        rem -= 1
-                    captured = False
-                    opposite_pos = -1
-                    opponent_stones = 0
-                    if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
-                        opposite_pos = _opp_pits_end - (pos - _my_pits_start)
-                        opponent_stones = buf[opposite_pos]
-                        if opponent_stones > 0:
-                            buf[_my_mancala] += 1 + opponent_stones
-                            buf[pos] = 0
-                            buf[opposite_pos] = 0
-                            captured = True
+                    if pos >= 14:
+                        pos = 0
+                    buf[pos] += 1
+                    rem -= 1
+                captured = False
+                opposite_pos = -1
+                opponent_stones = 0
+                if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
+                    opposite_pos = _opp_pits_end - (pos - _my_pits_start)
+                    opponent_stones = buf[opposite_pos]
+                    if opponent_stones > 0:
+                        buf[_my_mancala] += 1 + opponent_stones
+                        buf[pos] = 0
+                        buf[opposite_pos] = 0
+                        captured = True
 
-                    p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                    p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                    if p1_sum == 0 or p2_sum == 0:
-                        if _is_p1_max:
-                            child = (buf[6] + p1_sum) - (buf[13] + p2_sum)
-                        else:
-                            child = (buf[13] + p2_sum) - (buf[6] + p1_sum)
-                    else:
-                        sub_value = _NEG_INF
-                        for gc_pit in range(1, 7):
-                            gc_board_pos = _gc_pits_start + gc_pit - 1
-                            gc_stones = buf[gc_board_pos]
-                            if gc_stones == 0:
-                                continue
-                            buf[gc_board_pos] = 0
-                            gc_pos = gc_board_pos
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
+                p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
+                p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
+                if p1_sum == 0 or p2_sum == 0:
+                    child = _fast_eval(buf)
+                else:
+                    sub_value = _NEG_INF
+                    for gc_pit in range(1, 7):
+                        gc_board_pos = _gc_pits_start + gc_pit - 1
+                        gc_stones = buf[gc_board_pos]
+                        if gc_stones == 0:
+                            continue
+                        buf[gc_board_pos] = 0
+                        gc_pos = gc_board_pos
+                        gc_rem = gc_stones
+                        while gc_rem > 0:
+                            gc_pos += 1
+                            if gc_pos == _gc_opp_mancala:
                                 gc_pos += 1
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos += 1
-                                if gc_pos >= 14:
-                                    gc_pos = 0
-                                buf[gc_pos] += 1
-                                gc_rem -= 1
-                            gc_captured = False
-                            gc_opposite_pos = -1
-                            gc_opponent_stones = 0
-                            if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                                gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
-                                gc_opponent_stones = buf[gc_opposite_pos]
-                                if gc_opponent_stones > 0:
-                                    buf[_gc_mancala] += 1 + gc_opponent_stones
-                                    buf[gc_pos] = 0
-                                    buf[gc_opposite_pos] = 0
-                                    gc_captured = True
-                            _gp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                            _gp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                            if _gp1 == 0 or _gp2 == 0:
-                                if _is_p1_max:
-                                    gc_val = (buf[6] + _gp1) - (buf[13] + _gp2)
-                                else:
-                                    gc_val = (buf[13] + _gp2) - (buf[6] + _gp1)
-                            else:
-                                if _is_p1_max:
-                                    gc_val = buf[6] - buf[13]
-                                else:
-                                    gc_val = buf[13] - buf[6]
-                            if gc_captured:
-                                buf[gc_opposite_pos] = gc_opponent_stones
-                                buf[gc_pos] = 1
-                                buf[_gc_mancala] -= 1 + gc_opponent_stones
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                buf[gc_pos] -= 1
+                            if gc_pos >= 14:
+                                gc_pos = 0
+                            buf[gc_pos] += 1
+                            gc_rem -= 1
+                        gc_captured = False
+                        gc_opposite_pos = -1
+                        gc_opponent_stones = 0
+                        if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
+                            gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
+                            gc_opponent_stones = buf[gc_opposite_pos]
+                            if gc_opponent_stones > 0:
+                                buf[_gc_mancala] += 1 + gc_opponent_stones
+                                buf[gc_pos] = 0
+                                buf[gc_opposite_pos] = 0
+                                gc_captured = True
+                        gc_val = _fast_eval(buf)
+                        if gc_captured:
+                            buf[gc_opposite_pos] = gc_opponent_stones
+                            buf[gc_pos] = 1
+                            buf[_gc_mancala] -= 1 + gc_opponent_stones
+                        gc_rem = gc_stones
+                        while gc_rem > 0:
+                            buf[gc_pos] -= 1
+                            gc_pos -= 1
+                            if gc_pos < 0:
+                                gc_pos = 13
+                            if gc_pos == _gc_opp_mancala:
                                 gc_pos -= 1
-                                if gc_pos < 0:
-                                    gc_pos = 13
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos -= 1
-                                gc_rem -= 1
-                            buf[gc_board_pos] = gc_stones
-                            if gc_val > sub_value:
-                                if gc_val >= beta:
-                                    sub_value = gc_val
-                                    break
+                            gc_rem -= 1
+                        buf[gc_board_pos] = gc_stones
+                        if gc_val > sub_value:
+                            if gc_val >= beta:
                                 sub_value = gc_val
-                        child = sub_value
+                                break
+                            sub_value = gc_val
+                    child = sub_value
 
-                    if captured:
-                        buf[opposite_pos] = opponent_stones
-                        buf[pos] = 1
-                        buf[_my_mancala] -= 1 + opponent_stones
-                    rem = stones
-                    while rem > 0:
-                        buf[pos] -= 1
+                if captured:
+                    buf[opposite_pos] = opponent_stones
+                    buf[pos] = 1
+                    buf[_my_mancala] -= 1 + opponent_stones
+                rem = stones
+                while rem > 0:
+                    buf[pos] -= 1
+                    pos -= 1
+                    if pos < 0:
+                        pos = 13
+                    if pos == _opp_mancala:
                         pos -= 1
-                        if pos < 0:
-                            pos = 13
-                        if pos == _opp_mancala:
-                            pos -= 1
-                        rem -= 1
-                    buf[board_pos] = stones
+                    rem -= 1
+                buf[board_pos] = stones
 
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            else:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _max_value(new_board, next_player, next_depth, alpha, beta)
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            return value
+                if child < value:
+                    if child <= alpha:
+                        return child
+                    value = child
+                    if child < beta:
+                        beta = child
+        else:
+            for action in actions:
+                new_board, next_player = _apply_move(board, current_player, action)
+                child = _max_value(new_board, next_player, next_depth, alpha, beta)
+                if child < value:
+                    if child <= alpha:
+                        return child
+                    value = child
+                    if child < beta:
+                        beta = child
+        return value
 
-        # Patch mutual recursion: each helper's `_min_value` / `_max_value`
-        # default-arg slot is filled with the sibling function now that both
-        # are defined. Replaces LOAD_DEREF (closure) with LOAD_FAST on the
-        # hot recursive dispatch; saves a measurable fraction per node.
-        max_value.__defaults__ = max_value.__defaults__[:-1] + (min_value,)
-        min_value.__defaults__ = min_value.__defaults__[:-1] + (max_value,)
-
-    else:
-        # ============ CUSTOM-EVAL SPECIALIZED PAIR ============
-        # `eval_fn` is something other than logic.evaluate. All
-        # `if _eval_is_default:` branches in the search body are resolved
-        # to the False arm: inline 6-term pit sums and mancala-diff
-        # arithmetic dropped; leaf evaluation goes through the 1-arg
-        # `_fast_eval` shim defined in alphabeta_player's setup.
-        def max_value(board, current_player, depth, alpha, beta,
-                      _get_valid_moves=get_valid_moves,
-                      _apply_move=apply_move,
-                      _max_depth=max_depth,
-                      _NEG_INF=NEG_INF,
-                      _INF=INF,
-                      _fast_eval=_fast_eval,
-                      _my_pits_start=_mx_pits_start,
-                      _my_pits_end=_mx_pits_end,
-                      _my_mancala=_mx_mancala,
-                      _opp_mancala=_mx_opp_mancala,
-                      _opp_pits_end=_mx_opp_pits_end,
-                      _gc_pits_start=_mn_pits_start,
-                      _gc_pits_end=_mn_pits_end,
-                      _gc_mancala=_mn_mancala,
-                      _gc_opp_mancala=_mn_opp_mancala,
-                      _gc_opp_pits_end=_mn_opp_pits_end,
-                      _next_player=_max_next_player,
-                      _min_value=None):
-            """Custom-eval MAX helper. Same branch shape as the default
-            variant ([A]-[G] per the module docstring), but every eval
-            site goes through `_fast_eval(board)` -- the shim defined in
-            `alphabeta_player`'s setup -- instead of inlining arithmetic.
-            No `_is_p1_max` argument because the shim bakes `max_player` in.
-            """
-            # [A] Leaf.
-            if depth >= _max_depth:
-                return _fast_eval(board)
-            # [B] Terminal.
-            _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
-            _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
-            if _p1 == 0 or _p2 == 0:
-                return _fast_eval(board)
-            value = _NEG_INF
-            next_depth = depth + 1
-            actions = _get_valid_moves(board, current_player)
-            # [C] Deep ordered.
-            if next_depth + 2 < _max_depth and len(actions) > 1:
-                scored = []
-                for action in actions:
-                    new_board, _np = _apply_move(board, current_player, action)
-                    scored.append((_fast_eval(new_board), new_board))
-                scored.sort(key=_first, reverse=True)
-                for _score, new_board in scored:
-                    child = _min_value(new_board, _next_player, next_depth, alpha, beta)
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            # [D] GGP ordered (custom-eval variant). Same structure as the
-            # default-eval [D] branch; every eval site uses the shim.
-            elif next_depth + 2 == _max_depth and len(actions) > 1:
-                scored = []
-                for action in actions:
-                    new_board, _np = _apply_move(board, current_player, action)
-                    scored.append((_fast_eval(new_board), new_board))
-                scored.sort(key=_first, reverse=True)
-                for _score, new_board in scored:
-                    mp1 = new_board[0] + new_board[1] + new_board[2] + new_board[3] + new_board[4] + new_board[5]
-                    mp2 = new_board[7] + new_board[8] + new_board[9] + new_board[10] + new_board[11] + new_board[12]
-                    if mp1 == 0 or mp2 == 0:
-                        child = _fast_eval(new_board)
-                    else:
-                        buf = list(new_board)
-                        sub_value = _INF
-                        sub_beta = beta
-                        for gc_pit in range(1, 7):
-                            gc_board_pos = _gc_pits_start + gc_pit - 1
-                            gc_stones = buf[gc_board_pos]
-                            if gc_stones == 0:
-                                continue
-                            buf[gc_board_pos] = 0
-                            gc_pos = gc_board_pos
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                gc_pos += 1
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos += 1
-                                if gc_pos >= 14:
-                                    gc_pos = 0
-                                buf[gc_pos] += 1
-                                gc_rem -= 1
-                            gc_captured = False
-                            gc_opposite_pos = -1
-                            gc_opponent_stones = 0
-                            if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                                gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
-                                gc_opponent_stones = buf[gc_opposite_pos]
-                                if gc_opponent_stones > 0:
-                                    buf[_gc_mancala] += 1 + gc_opponent_stones
-                                    buf[gc_pos] = 0
-                                    buf[gc_opposite_pos] = 0
-                                    gc_captured = True
-
-                            gcp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                            gcp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                            if gcp1 == 0 or gcp2 == 0:
-                                gc_child = _fast_eval(buf)
-                            else:
-                                gg_value = _NEG_INF
-                                for ggc_pit in range(1, 7):
-                                    ggc_board_pos = _my_pits_start + ggc_pit - 1
-                                    ggc_stones = buf[ggc_board_pos]
-                                    if ggc_stones == 0:
-                                        continue
-                                    buf[ggc_board_pos] = 0
-                                    ggc_pos = ggc_board_pos
-                                    ggc_rem = ggc_stones
-                                    while ggc_rem > 0:
-                                        ggc_pos += 1
-                                        if ggc_pos == _opp_mancala:
-                                            ggc_pos += 1
-                                        if ggc_pos >= 14:
-                                            ggc_pos = 0
-                                        buf[ggc_pos] += 1
-                                        ggc_rem -= 1
-                                    ggc_captured = False
-                                    ggc_opposite_pos = -1
-                                    ggc_opponent_stones = 0
-                                    if _my_pits_start <= ggc_pos <= _my_pits_end and buf[ggc_pos] == 1:
-                                        ggc_opposite_pos = _opp_pits_end - (ggc_pos - _my_pits_start)
-                                        ggc_opponent_stones = buf[ggc_opposite_pos]
-                                        if ggc_opponent_stones > 0:
-                                            buf[_my_mancala] += 1 + ggc_opponent_stones
-                                            buf[ggc_pos] = 0
-                                            buf[ggc_opposite_pos] = 0
-                                            ggc_captured = True
-
-                                    leaf_val = _fast_eval(buf)
-
-                                    if ggc_captured:
-                                        buf[ggc_opposite_pos] = ggc_opponent_stones
-                                        buf[ggc_pos] = 1
-                                        buf[_my_mancala] -= 1 + ggc_opponent_stones
-                                    ggc_rem = ggc_stones
-                                    while ggc_rem > 0:
-                                        buf[ggc_pos] -= 1
-                                        ggc_pos -= 1
-                                        if ggc_pos < 0:
-                                            ggc_pos = 13
-                                        if ggc_pos == _opp_mancala:
-                                            ggc_pos -= 1
-                                        ggc_rem -= 1
-                                    buf[ggc_board_pos] = ggc_stones
-
-                                    if leaf_val > gg_value:
-                                        if leaf_val >= sub_beta:
-                                            gg_value = leaf_val
-                                            break
-                                        gg_value = leaf_val
-                                gc_child = gg_value
-
-                            if gc_captured:
-                                buf[gc_opposite_pos] = gc_opponent_stones
-                                buf[gc_pos] = 1
-                                buf[_gc_mancala] -= 1 + gc_opponent_stones
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                buf[gc_pos] -= 1
-                                gc_pos -= 1
-                                if gc_pos < 0:
-                                    gc_pos = 13
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos -= 1
-                                gc_rem -= 1
-                            buf[gc_board_pos] = gc_stones
-
-                            if gc_child < sub_value:
-                                if gc_child <= alpha:
-                                    sub_value = gc_child
-                                    break
-                                sub_value = gc_child
-                                if gc_child < sub_beta:
-                                    sub_beta = gc_child
-                        child = sub_value
-
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            # [E] Leaf-parent fallback: children are leaves. Mostly dead
-            # during the d7 benchmark (GGP-ordered catches the len>1 case);
-            # live at low-depth correctness gates.
-            elif next_depth >= _max_depth:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _min_value(new_board, next_player, next_depth, alpha, beta)
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            # [F] Grandparent inline (no outer ordering): one ply from the
-            # leaves, len<=1 or ordering skipped. Inline the grandchild
-            # layer directly on `buf` via make/unmake.
-            elif next_depth + 1 >= _max_depth:
-                buf = list(board)
-                for pit in range(1, 7):
-                    board_pos = _my_pits_start + pit - 1
-                    stones = buf[board_pos]
-                    if stones == 0:
-                        continue
-                    buf[board_pos] = 0
-                    pos = board_pos
-                    rem = stones
-                    while rem > 0:
-                        pos += 1
-                        if pos == _opp_mancala:
-                            pos += 1
-                        if pos >= 14:
-                            pos = 0
-                        buf[pos] += 1
-                        rem -= 1
-                    captured = False
-                    opposite_pos = -1
-                    opponent_stones = 0
-                    if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
-                        opposite_pos = _opp_pits_end - (pos - _my_pits_start)
-                        opponent_stones = buf[opposite_pos]
-                        if opponent_stones > 0:
-                            buf[_my_mancala] += 1 + opponent_stones
-                            buf[pos] = 0
-                            buf[opposite_pos] = 0
-                            captured = True
-
-                    p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                    p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                    if p1_sum == 0 or p2_sum == 0:
-                        child = _fast_eval(buf)
-                    else:
-                        sub_value = _INF
-                        for gc_pit in range(1, 7):
-                            gc_board_pos = _gc_pits_start + gc_pit - 1
-                            gc_stones = buf[gc_board_pos]
-                            if gc_stones == 0:
-                                continue
-                            buf[gc_board_pos] = 0
-                            gc_pos = gc_board_pos
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                gc_pos += 1
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos += 1
-                                if gc_pos >= 14:
-                                    gc_pos = 0
-                                buf[gc_pos] += 1
-                                gc_rem -= 1
-                            gc_captured = False
-                            gc_opposite_pos = -1
-                            gc_opponent_stones = 0
-                            if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                                gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
-                                gc_opponent_stones = buf[gc_opposite_pos]
-                                if gc_opponent_stones > 0:
-                                    buf[_gc_mancala] += 1 + gc_opponent_stones
-                                    buf[gc_pos] = 0
-                                    buf[gc_opposite_pos] = 0
-                                    gc_captured = True
-                            gc_val = _fast_eval(buf)
-                            if gc_captured:
-                                buf[gc_opposite_pos] = gc_opponent_stones
-                                buf[gc_pos] = 1
-                                buf[_gc_mancala] -= 1 + gc_opponent_stones
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                buf[gc_pos] -= 1
-                                gc_pos -= 1
-                                if gc_pos < 0:
-                                    gc_pos = 13
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos -= 1
-                                gc_rem -= 1
-                            buf[gc_board_pos] = gc_stones
-                            if gc_val < sub_value:
-                                if gc_val <= alpha:
-                                    sub_value = gc_val
-                                    break
-                                sub_value = gc_val
-                        child = sub_value
-
-                    if captured:
-                        buf[opposite_pos] = opponent_stones
-                        buf[pos] = 1
-                        buf[_my_mancala] -= 1 + opponent_stones
-                    rem = stones
-                    while rem > 0:
-                        buf[pos] -= 1
-                        pos -= 1
-                        if pos < 0:
-                            pos = 13
-                        if pos == _opp_mancala:
-                            pos -= 1
-                        rem -= 1
-                    buf[board_pos] = stones
-
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            else:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _min_value(new_board, next_player, next_depth, alpha, beta)
-                    if child > value:
-                        if child >= beta:
-                            return child
-                        value = child
-                        if child > alpha:
-                            alpha = child
-            return value
-
-        def min_value(board, current_player, depth, alpha, beta,
-                      _get_valid_moves=get_valid_moves,
-                      _apply_move=apply_move,
-                      _max_depth=max_depth,
-                      _INF=INF,
-                      _NEG_INF=NEG_INF,
-                      _fast_eval=_fast_eval,
-                      _my_pits_start=_mn_pits_start,
-                      _my_pits_end=_mn_pits_end,
-                      _my_mancala=_mn_mancala,
-                      _opp_mancala=_mn_opp_mancala,
-                      _opp_pits_end=_mn_opp_pits_end,
-                      _gc_pits_start=_mx_pits_start,
-                      _gc_pits_end=_mx_pits_end,
-                      _gc_mancala=_mx_mancala,
-                      _gc_opp_mancala=_mx_opp_mancala,
-                      _gc_opp_pits_end=_mx_opp_pits_end,
-                      _next_player=_min_next_player,
-                      _max_value=None):
-            """Custom-eval MIN helper. Mirror of the custom MAX helper
-            with cutoff sense flipped. No [D] GGP-ordered branch; see the
-            default-variant MIN docstring for the reason.
-            """
-            # [A] Leaf.
-            if depth >= _max_depth:
-                return _fast_eval(board)
-            # [B] Terminal.
-            _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
-            _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
-            if _p1 == 0 or _p2 == 0:
-                return _fast_eval(board)
-            value = _INF
-            next_depth = depth + 1
-            actions = _get_valid_moves(board, current_player)
-            # [C] Deep ordered.
-            if next_depth + 1 < _max_depth and len(actions) > 1:
-                scored = []
-                for action in actions:
-                    new_board, _np = _apply_move(board, current_player, action)
-                    scored.append((_fast_eval(new_board), new_board))
-                scored.sort(key=_first)
-                for _score, new_board in scored:
-                    child = _max_value(new_board, _next_player, next_depth, alpha, beta)
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            elif next_depth >= _max_depth:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _max_value(new_board, next_player, next_depth, alpha, beta)
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            elif next_depth + 1 >= _max_depth:
-                buf = list(board)
-                for pit in range(1, 7):
-                    board_pos = _my_pits_start + pit - 1
-                    stones = buf[board_pos]
-                    if stones == 0:
-                        continue
-                    buf[board_pos] = 0
-                    pos = board_pos
-                    rem = stones
-                    while rem > 0:
-                        pos += 1
-                        if pos == _opp_mancala:
-                            pos += 1
-                        if pos >= 14:
-                            pos = 0
-                        buf[pos] += 1
-                        rem -= 1
-                    captured = False
-                    opposite_pos = -1
-                    opponent_stones = 0
-                    if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
-                        opposite_pos = _opp_pits_end - (pos - _my_pits_start)
-                        opponent_stones = buf[opposite_pos]
-                        if opponent_stones > 0:
-                            buf[_my_mancala] += 1 + opponent_stones
-                            buf[pos] = 0
-                            buf[opposite_pos] = 0
-                            captured = True
-
-                    p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
-                    p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
-                    if p1_sum == 0 or p2_sum == 0:
-                        child = _fast_eval(buf)
-                    else:
-                        sub_value = _NEG_INF
-                        for gc_pit in range(1, 7):
-                            gc_board_pos = _gc_pits_start + gc_pit - 1
-                            gc_stones = buf[gc_board_pos]
-                            if gc_stones == 0:
-                                continue
-                            buf[gc_board_pos] = 0
-                            gc_pos = gc_board_pos
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                gc_pos += 1
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos += 1
-                                if gc_pos >= 14:
-                                    gc_pos = 0
-                                buf[gc_pos] += 1
-                                gc_rem -= 1
-                            gc_captured = False
-                            gc_opposite_pos = -1
-                            gc_opponent_stones = 0
-                            if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                                gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
-                                gc_opponent_stones = buf[gc_opposite_pos]
-                                if gc_opponent_stones > 0:
-                                    buf[_gc_mancala] += 1 + gc_opponent_stones
-                                    buf[gc_pos] = 0
-                                    buf[gc_opposite_pos] = 0
-                                    gc_captured = True
-                            gc_val = _fast_eval(buf)
-                            if gc_captured:
-                                buf[gc_opposite_pos] = gc_opponent_stones
-                                buf[gc_pos] = 1
-                                buf[_gc_mancala] -= 1 + gc_opponent_stones
-                            gc_rem = gc_stones
-                            while gc_rem > 0:
-                                buf[gc_pos] -= 1
-                                gc_pos -= 1
-                                if gc_pos < 0:
-                                    gc_pos = 13
-                                if gc_pos == _gc_opp_mancala:
-                                    gc_pos -= 1
-                                gc_rem -= 1
-                            buf[gc_board_pos] = gc_stones
-                            if gc_val > sub_value:
-                                if gc_val >= beta:
-                                    sub_value = gc_val
-                                    break
-                                sub_value = gc_val
-                        child = sub_value
-
-                    if captured:
-                        buf[opposite_pos] = opponent_stones
-                        buf[pos] = 1
-                        buf[_my_mancala] -= 1 + opponent_stones
-                    rem = stones
-                    while rem > 0:
-                        buf[pos] -= 1
-                        pos -= 1
-                        if pos < 0:
-                            pos = 13
-                        if pos == _opp_mancala:
-                            pos -= 1
-                        rem -= 1
-                    buf[board_pos] = stones
-
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            else:
-                for action in actions:
-                    new_board, next_player = _apply_move(board, current_player, action)
-                    child = _max_value(new_board, next_player, next_depth, alpha, beta)
-                    if child < value:
-                        if child <= alpha:
-                            return child
-                        value = child
-                        if child < beta:
-                            beta = child
-            return value
-
-        # See the matching comment in the default-pair branch above for
-        # why we patch mutual recursion via `__defaults__`.
-        max_value.__defaults__ = max_value.__defaults__[:-1] + (min_value,)
-        min_value.__defaults__ = min_value.__defaults__[:-1] + (max_value,)
+    # See the matching comment in the default-pair branch above for
+    # why we patch mutual recursion via `__defaults__`.
+    max_value.__defaults__ = max_value.__defaults__[:-1] + (min_value,)
+    min_value.__defaults__ = min_value.__defaults__[:-1] + (max_value,)
 
     # ----- Root loop -----------------------------------------------------
     # Pick the child with the highest `min_value(...)` value. At max_depth
