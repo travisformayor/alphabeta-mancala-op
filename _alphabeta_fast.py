@@ -25,6 +25,14 @@ Speed techniques layered on top of textbook alpha-beta:
        - max/min side (alpha-beta direction, ordering sense, INF sentinel)
        - default-eval / custom-eval (inline arithmetic vs. shim call)
      giving 4 near-identical helper bodies. Chosen at entry to the call.
+  5. List-returning, per-player-specialized `_apply_move_list_p1/p2` for
+     the one-layer-down apply sites (deep-ordered [C], leaf-parent [E],
+     fallback [G]). Each specialization bakes its side's geometry as
+     literals, skips the `if player == 1` dispatch, and returns a plain
+     `list` instead of `tuple(b)` -- saving one 14-element tuple build
+     per child. The sow loop's `if pos == opp_mancala: pos += 1` /
+     `if pos >= 14: pos = 0` pair is replaced by a single indexed read
+     into a precomputed `_NEXT_P1` / `_NEXT_P2` lookup table.
 
 At runtime `alphabeta_player` defines two helper functions -- `max_value`
 and `min_value` -- using one of two specializations. Each helper body is a
@@ -68,6 +76,129 @@ def _first(item):
     """Sort key: first element of a tuple. Hoisted to module scope so it
     is a cheap LOAD_GLOBAL rather than a closure capture."""
     return item[0]
+
+
+# ---------------------------------------------------------------------------
+# Specialized get_valid_moves (per-player, unrolled)
+# ---------------------------------------------------------------------------
+# Equivalent to `logic.get_valid_moves(board, 1 or 2)` but with the pit
+# indices unrolled (6 unconditional bounds-known reads + 6 conditional
+# appends) and no `for i in range(6)` loop overhead / no intermediate
+# `pits` tuple lookup. Bound once at helper entry as `_my_valid`.
+def _valid_moves_p1(b):
+    r = []
+    if b[0]: r.append(1)
+    if b[1]: r.append(2)
+    if b[2]: r.append(3)
+    if b[3]: r.append(4)
+    if b[4]: r.append(5)
+    if b[5]: r.append(6)
+    return r
+
+
+def _valid_moves_p2(b):
+    r = []
+    if b[7]: r.append(1)
+    if b[8]: r.append(2)
+    if b[9]: r.append(3)
+    if b[10]: r.append(4)
+    if b[11]: r.append(5)
+    if b[12]: r.append(6)
+    return r
+
+
+# ---------------------------------------------------------------------------
+# List-returning apply_move (representation optimization, ported from exp_0017)
+# ---------------------------------------------------------------------------
+# `logic.apply_move` does `b = list(board)` + mutate + `return (tuple(b), ...)`.
+# The final `tuple(b)` walks the 14 ints and builds an immutable container
+# every single time. Inside alphabeta's deep-ordered [C] / leaf-parent [E] /
+# fallback branches we only use the resulting board for indexed reads in
+# `_fast_eval(new_board)` and as input to the next apply / min_value call --
+# neither requires an immutable board. Returning a plain list skips that
+# final tuple allocation.
+#
+# Per-player specialization bakes `my_pits_start`, `my_mancala`, and
+# `opp_mancala` in as literals; the caller picks the right pair once at
+# `alphabeta_player` entry.
+#
+# _NEXT_P1[pos] / _NEXT_P2[pos] = next sow position, with opponent-mancala
+# skip and wrap folded into a single indexed read per stone. Replaces two
+# conditional branches (`if pos == opp_mancala: pos += 1` + `if pos >= 14:
+# pos = 0`) with one tuple load.
+#
+#   P1 sow path: 0->1->2->3->4->5->6->7->8->9->10->11->12->0->...
+#   P2 sow path: 0->1->2->3->4->5->7->8->9->10->11->12->13->0->...
+#                                     ^- skip 6
+# Index 13 is never visited during a P1 sow; index 6 never during P2. Those
+# slots carry safe dummy values.
+#
+# Semantics must remain identical to logic.apply_move: same sowing rules,
+# same opponent-mancala skip, same capture rule, same next-player return.
+# Only the return container type differs.
+_NEXT_P1 = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0)  # 13 never visited
+_NEXT_P2 = (1, 2, 3, 4, 5, 7, 7, 8, 9, 10, 11, 12, 13, 0)  # 6 never visited
+
+# Reverse-direction tables for make/unmake: walking pos *backward* during
+# the undo of an inline sow loop. Same skip rules as _NEXT but reversed
+# (skips the opp_mancala on backward walks too). Used by the grandparent
+# [F] / GGP [D] inline branches when undoing a sow.
+#   P1 unsow: 0->12 (wrap -1->13 then skip 13->12), 1->0, ..., 12->11
+#   P2 unsow: 0->13, 1->0, ..., 5->4, 7->5 (skip 6), 8->7, ..., 13->12
+_PREV_P1 = (12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)  # 13 never visited
+_PREV_P2 = (13, 0, 1, 2, 3, 4, 5, 5, 7, 8, 9, 10, 11, 12)  # 6 never visited
+
+
+def _apply_move_list_p1(board, pit, _NEXT=_NEXT_P1):
+    """Player-1 specialized apply_move (list-returning). Uses _NEXT_P1
+    sowing lookup to avoid per-stone skip/wrap branches."""
+    b = list(board)
+    board_pos = pit - 1  # my_pits_start = 0
+    stones = b[board_pos]
+    b[board_pos] = 0
+
+    pos = board_pos
+    while stones > 0:
+        pos = _NEXT[pos]
+        b[pos] += 1
+        stones -= 1
+
+    # Capture if last stone landed in our empty pit (pos in 0..5, stone count 1)
+    if pos <= 5 and b[pos] == 1:
+        opposite_pos = 12 - pos  # opp_pits_end(12) - (pos - 0)
+        opponent_stones = b[opposite_pos]
+        if opponent_stones > 0:
+            b[6] += 1 + opponent_stones
+            b[pos] = 0
+            b[opposite_pos] = 0
+
+    return (b, 2)
+
+
+def _apply_move_list_p2(board, pit, _NEXT=_NEXT_P2):
+    """Player-2 specialized apply_move (list-returning). Uses _NEXT_P2
+    sowing lookup to avoid per-stone skip/wrap branches."""
+    b = list(board)
+    board_pos = 6 + pit  # my_pits_start = 7; 7 + pit - 1 = 6 + pit
+    stones = b[board_pos]
+    b[board_pos] = 0
+
+    pos = board_pos
+    while stones > 0:
+        pos = _NEXT[pos]
+        b[pos] += 1
+        stones -= 1
+
+    # Capture if last stone landed in our empty pit (pos in 7..12, stone count 1)
+    if 7 <= pos <= 12 and b[pos] == 1:
+        opposite_pos = 12 - pos  # opp_pits_end(5) - (pos - 7) simplifies to 12-pos
+        opponent_stones = b[opposite_pos]
+        if opponent_stones > 0:
+            b[13] += 1 + opponent_stones
+            b[pos] = 0
+            b[opposite_pos] = 0
+
+    return (b, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +280,47 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
             return _orig(board, _mp)
     _is_p1_max = (max_player == 1)
 
+    # [B] terminal-eval helper bound once per alphabeta_player call.
+    # Skips the 12-add pit-sum recomputation inside _fast_eval by
+    # taking pre-computed _p1/_p2 from the caller. Identical
+    # semantics to _fast_eval_pN's terminal branch for default eval,
+    # and falls back to _fast_eval for custom eval_fn. One extra
+    # Python call per [B] hit, but 12 fewer adds.
+    if _eval_is_default:
+        if _is_p1_max:
+            def _term_eval(b, p1, p2):
+                return (b[6] + p1) - (b[13] + p2)
+        else:
+            def _term_eval(b, p1, p2):
+                return (b[13] + p2) - (b[6] + p1)
+    else:
+        def _term_eval(b, p1, p2, _fe=_fast_eval):
+            return _fe(b)
+
+    # Pick per-player specialized apply_move. max_value always moves as
+    # max_player; min_value always moves as the opponent. Binding the
+    # right specialization once avoids the `if player == 1` branch per call,
+    # and the list-returning variants skip `tuple(b)` per child (see
+    # _apply_move_list_pN docstrings).
+    if _is_p1_max:
+        _mx_apply = _apply_move_list_p1
+        _mn_apply = _apply_move_list_p2
+        _mx_next = _NEXT_P1
+        _mn_next = _NEXT_P2
+        _mx_prev = _PREV_P1
+        _mn_prev = _PREV_P2
+        _mx_valid = _valid_moves_p1
+        _mn_valid = _valid_moves_p2
+    else:
+        _mx_apply = _apply_move_list_p2
+        _mn_apply = _apply_move_list_p1
+        _mx_next = _NEXT_P2
+        _mn_next = _NEXT_P1
+        _mx_prev = _PREV_P2
+        _mn_prev = _PREV_P1
+        _mx_valid = _valid_moves_p2
+        _mn_valid = _valid_moves_p1
+
     # Geometry for the two sides. "_mx_" = the side that `max_value` acts
     # as, "_mn_" = the side that `min_value` acts as. Each helper sees its
     # own side as "my" and its opponent's side as "grandchild" because the
@@ -178,8 +350,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     # that binds max_player into the user's eval_fn. Same helper bodies
     # serve both paths.
     def max_value(board, current_player, depth, alpha, beta,
-                  _get_valid_moves=get_valid_moves,
-                  _apply_move=apply_move,
+                  _get_valid_moves=_mx_valid,
+                  _apply_move=_mx_apply,
                   _max_depth=max_depth,
                   _NEG_INF=NEG_INF,
                   _INF=INF,
@@ -194,7 +366,12 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                   _gc_mancala=_mn_mancala,
                   _gc_opp_mancala=_mn_opp_mancala,
                   _gc_opp_pits_end=_mn_opp_pits_end,
+                  _my_next=_mx_next,
+                  _my_prev=_mx_prev,
+                  _gc_next=_mn_next,
+                  _gc_prev=_mn_prev,
                   _next_player=_max_next_player,
+                  _term=_term_eval,
                   _min_value=None):
         """Custom-eval MAX helper. Same branch shape as the default
         variant ([A]-[G] per the module docstring), but every eval
@@ -209,15 +386,18 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
         _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
         if _p1 == 0 or _p2 == 0:
-            return _fast_eval(board)
+            # Pre-bound terminal eval reuses already-computed _p1/_p2
+            # sums -- saves the 12-add recomputation inside _fast_eval.
+            # Still one Python call, but its body is 1 line.
+            return _term(board, _p1, _p2)
         value = _NEG_INF
         next_depth = depth + 1
-        actions = _get_valid_moves(board, current_player)
+        actions = _get_valid_moves(board)
         # [C] Deep ordered.
         if next_depth + 2 < _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
-                new_board, _np = _apply_move(board, current_player, action)
+                new_board, _np = _apply_move(board, action)
                 scored.append((_fast_eval(new_board), new_board))
             scored.sort(key=_first, reverse=True)
             for _score, new_board in scored:
@@ -233,7 +413,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         elif next_depth + 2 == _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
-                new_board, _np = _apply_move(board, current_player, action)
+                new_board, _np = _apply_move(board, action)
                 scored.append((_fast_eval(new_board), new_board))
             scored.sort(key=_first, reverse=True)
             for _score, new_board in scored:
@@ -254,11 +434,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_pos = gc_board_pos
                         gc_rem = gc_stones
                         while gc_rem > 0:
-                            gc_pos += 1
-                            if gc_pos == _gc_opp_mancala:
-                                gc_pos += 1
-                            if gc_pos >= 14:
-                                gc_pos = 0
+                            gc_pos = _gc_next[gc_pos]
                             buf[gc_pos] += 1
                             gc_rem -= 1
                         gc_captured = False
@@ -288,11 +464,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 ggc_pos = ggc_board_pos
                                 ggc_rem = ggc_stones
                                 while ggc_rem > 0:
-                                    ggc_pos += 1
-                                    if ggc_pos == _opp_mancala:
-                                        ggc_pos += 1
-                                    if ggc_pos >= 14:
-                                        ggc_pos = 0
+                                    ggc_pos = _my_next[ggc_pos]
                                     buf[ggc_pos] += 1
                                     ggc_rem -= 1
                                 ggc_captured = False
@@ -316,11 +488,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 ggc_rem = ggc_stones
                                 while ggc_rem > 0:
                                     buf[ggc_pos] -= 1
-                                    ggc_pos -= 1
-                                    if ggc_pos < 0:
-                                        ggc_pos = 13
-                                    if ggc_pos == _opp_mancala:
-                                        ggc_pos -= 1
+                                    ggc_pos = _my_prev[ggc_pos]
                                     ggc_rem -= 1
                                 buf[ggc_board_pos] = ggc_stones
 
@@ -338,11 +506,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_rem = gc_stones
                         while gc_rem > 0:
                             buf[gc_pos] -= 1
-                            gc_pos -= 1
-                            if gc_pos < 0:
-                                gc_pos = 13
-                            if gc_pos == _gc_opp_mancala:
-                                gc_pos -= 1
+                            gc_pos = _gc_prev[gc_pos]
                             gc_rem -= 1
                         buf[gc_board_pos] = gc_stones
 
@@ -366,7 +530,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         # live at low-depth correctness gates.
         elif next_depth >= _max_depth:
             for action in actions:
-                new_board, next_player = _apply_move(board, current_player, action)
+                new_board, next_player = _apply_move(board, action)
                 child = _min_value(new_board, next_player, next_depth, alpha, beta)
                 if child > value:
                     if child >= beta:
@@ -388,11 +552,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 pos = board_pos
                 rem = stones
                 while rem > 0:
-                    pos += 1
-                    if pos == _opp_mancala:
-                        pos += 1
-                    if pos >= 14:
-                        pos = 0
+                    pos = _my_next[pos]
                     buf[pos] += 1
                     rem -= 1
                 captured = False
@@ -422,11 +582,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_pos = gc_board_pos
                         gc_rem = gc_stones
                         while gc_rem > 0:
-                            gc_pos += 1
-                            if gc_pos == _gc_opp_mancala:
-                                gc_pos += 1
-                            if gc_pos >= 14:
-                                gc_pos = 0
+                            gc_pos = _gc_next[gc_pos]
                             buf[gc_pos] += 1
                             gc_rem -= 1
                         gc_captured = False
@@ -448,11 +604,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_rem = gc_stones
                         while gc_rem > 0:
                             buf[gc_pos] -= 1
-                            gc_pos -= 1
-                            if gc_pos < 0:
-                                gc_pos = 13
-                            if gc_pos == _gc_opp_mancala:
-                                gc_pos -= 1
+                            gc_pos = _gc_prev[gc_pos]
                             gc_rem -= 1
                         buf[gc_board_pos] = gc_stones
                         if gc_val < sub_value:
@@ -469,11 +621,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 rem = stones
                 while rem > 0:
                     buf[pos] -= 1
-                    pos -= 1
-                    if pos < 0:
-                        pos = 13
-                    if pos == _opp_mancala:
-                        pos -= 1
+                    pos = _my_prev[pos]
                     rem -= 1
                 buf[board_pos] = stones
 
@@ -485,7 +633,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         alpha = child
         else:
             for action in actions:
-                new_board, next_player = _apply_move(board, current_player, action)
+                new_board, next_player = _apply_move(board, action)
                 child = _min_value(new_board, next_player, next_depth, alpha, beta)
                 if child > value:
                     if child >= beta:
@@ -496,8 +644,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         return value
 
     def min_value(board, current_player, depth, alpha, beta,
-                  _get_valid_moves=get_valid_moves,
-                  _apply_move=apply_move,
+                  _get_valid_moves=_mn_valid,
+                  _apply_move=_mn_apply,
                   _max_depth=max_depth,
                   _INF=INF,
                   _NEG_INF=NEG_INF,
@@ -512,7 +660,12 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                   _gc_mancala=_mx_mancala,
                   _gc_opp_mancala=_mx_opp_mancala,
                   _gc_opp_pits_end=_mx_opp_pits_end,
+                  _my_next=_mn_next,
+                  _my_prev=_mn_prev,
+                  _gc_next=_mx_next,
+                  _gc_prev=_mx_prev,
                   _next_player=_min_next_player,
+                  _term=_term_eval,
                   _max_value=None):
         """Custom-eval MIN helper. Mirror of the custom MAX helper
         with cutoff sense flipped. No [D] GGP-ordered branch; see the
@@ -525,15 +678,18 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         _p1 = board[0] + board[1] + board[2] + board[3] + board[4] + board[5]
         _p2 = board[7] + board[8] + board[9] + board[10] + board[11] + board[12]
         if _p1 == 0 or _p2 == 0:
-            return _fast_eval(board)
+            # Pre-bound terminal eval reuses already-computed _p1/_p2
+            # sums -- saves the 12-add recomputation. Eval is always
+            # from max_player's POV so same _term as max_value [B].
+            return _term(board, _p1, _p2)
         value = _INF
         next_depth = depth + 1
-        actions = _get_valid_moves(board, current_player)
+        actions = _get_valid_moves(board)
         # [C] Deep ordered.
         if next_depth + 1 < _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
-                new_board, _np = _apply_move(board, current_player, action)
+                new_board, _np = _apply_move(board, action)
                 scored.append((_fast_eval(new_board), new_board))
             scored.sort(key=_first)
             for _score, new_board in scored:
@@ -546,7 +702,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         beta = child
         elif next_depth >= _max_depth:
             for action in actions:
-                new_board, next_player = _apply_move(board, current_player, action)
+                new_board, next_player = _apply_move(board, action)
                 child = _max_value(new_board, next_player, next_depth, alpha, beta)
                 if child < value:
                     if child <= alpha:
@@ -565,11 +721,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 pos = board_pos
                 rem = stones
                 while rem > 0:
-                    pos += 1
-                    if pos == _opp_mancala:
-                        pos += 1
-                    if pos >= 14:
-                        pos = 0
+                    pos = _my_next[pos]
                     buf[pos] += 1
                     rem -= 1
                 captured = False
@@ -599,11 +751,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_pos = gc_board_pos
                         gc_rem = gc_stones
                         while gc_rem > 0:
-                            gc_pos += 1
-                            if gc_pos == _gc_opp_mancala:
-                                gc_pos += 1
-                            if gc_pos >= 14:
-                                gc_pos = 0
+                            gc_pos = _gc_next[gc_pos]
                             buf[gc_pos] += 1
                             gc_rem -= 1
                         gc_captured = False
@@ -625,11 +773,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_rem = gc_stones
                         while gc_rem > 0:
                             buf[gc_pos] -= 1
-                            gc_pos -= 1
-                            if gc_pos < 0:
-                                gc_pos = 13
-                            if gc_pos == _gc_opp_mancala:
-                                gc_pos -= 1
+                            gc_pos = _gc_prev[gc_pos]
                             gc_rem -= 1
                         buf[gc_board_pos] = gc_stones
                         if gc_val > sub_value:
@@ -646,11 +790,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 rem = stones
                 while rem > 0:
                     buf[pos] -= 1
-                    pos -= 1
-                    if pos < 0:
-                        pos = 13
-                    if pos == _opp_mancala:
-                        pos -= 1
+                    pos = _my_prev[pos]
                     rem -= 1
                 buf[board_pos] = stones
 
@@ -662,7 +802,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         beta = child
         else:
             for action in actions:
-                new_board, next_player = _apply_move(board, current_player, action)
+                new_board, next_player = _apply_move(board, action)
                 child = _max_value(new_board, next_player, next_depth, alpha, beta)
                 if child < value:
                     if child <= alpha:
@@ -691,8 +831,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     _root_next = _max_next_player
     if max_depth >= 2:
         scored = []
-        for action in get_valid_moves(board, player):
-            new_board, _np = apply_move(board, player, action)
+        for action in _mx_valid(board):
+            new_board, _np = _mx_apply(board, action)
             scored.append((_fast_eval(new_board), action, new_board))
         scored.sort(key=_first, reverse=True)
         for _score, action, new_board in scored:
@@ -704,8 +844,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 alpha = value
     else:
         # max_depth == 1: one ply only, skip the sort (no subtree to prune).
-        for action in get_valid_moves(board, player):
-            new_board, _np = apply_move(board, player, action)
+        for action in _mx_valid(board):
+            new_board, _np = _mx_apply(board, action)
             child_value = min_value(new_board, _root_next, 1, alpha, beta)
             if child_value > value:
                 value = child_value
