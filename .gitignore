@@ -11,3 +11,6 @@ __pycache__/
 *.out
 *.fdb_latexmk
 *.synctex.gz
+
+# Evo backup
+evo-run-2026-04-19.tar.gz
