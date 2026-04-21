@@ -5,42 +5,12 @@ Same CLI the class project used, with one invisible change: when the
 args match the v2-optimized shape (random vs alphabeta, default eval),
 games are dispatched through a multiprocessing-backed parallel
 tournament with a per-worker opening-book cache, three-stage preseed
-BFS, and LPT scheduling. Every other combination (minimax, --alt-eval,
-alphabeta-vs-random reversed, etc.) runs through the unchanged serial
-driver. There's no flag to pick between the two -- the fast path is
-automatic for the shape that can benefit.
+BFS, and LPT scheduling. Every other combination runs through the
+unchanged serial driver. There's no flag -- the fast path is automatic
+for the shape that can benefit.
 
-Usage:
-    python3 run_games.py --p1 <type> --p2 <type> --depth N --games N [options]
-
-Player types (for --p1 / --p2):
-    random, minimax, alphabeta
-
-Options:
-    --seed N       RNG seed (default: 1). In the parallel fast path,
-                   games use [seed, seed+1, ..., seed+games-1]. In the
-                   serial path this seeds `random` once before the
-                   first game.
-    --alt-eval     Use the custom ``evaluate_total`` utility instead of
-                   the default rubric ``evaluate``. Forces the serial
-                   path (the parallel tournament uses default eval).
-
-Examples:
-    python3 run_games.py --p1 random --p2 minimax   --depth 2  --games 1   --seed 5
-    python3 run_games.py --p1 random --p2 alphabeta --depth 10 --games 100
-    python3 run_games.py --p1 random --p2 alphabeta --depth 5  --games 100 --alt-eval
-
-Module layout (top to bottom):
-
-    1. CLI (argparse parser + value validation).
-    2. Serial driver: `play_game` / `play_games` for any (p1, p2)
-       combo, with per-move AI timing. This is the original
-       class-exercise path.
-    3. Parallel tournament: `run_tournament` plus preseed BFS, LPT
-       scheduling, and pool lifecycle. Used automatically when the
-       CLI args match (random, alphabeta, default eval).
-    4. Shared output helper.
-    5. main() entry point.
+In the parallel fast path, games use seeds [seed, ..., seed+games-1];
+in the serial path ``--seed`` seeds `random` once before the first game.
 """
 
 import argparse
@@ -109,18 +79,6 @@ def validate_args(args, parser):
         parser.error("--games must be >= 1")
 
 
-def _use_parallel_fast_path(args):
-    """True when the args match the shape the parallel tournament is
-    specialized for. No flag exposes this choice; it's purely a
-    performance optimization for the common benchmark case.
-    """
-    return (
-        args.p1 == "random"
-        and args.p2 == "alphabeta"
-        and not args.alt_eval
-    )
-
-
 # ---------------------------------------------------------------------------
 # Serial driver (any p1/p2 combo, per-move timing)
 # ---------------------------------------------------------------------------
@@ -173,7 +131,17 @@ def play_game(p1_type, p2_type, depth, eval_fn):
 
 
 def play_games(p1_type, p2_type, depth, num_games, seed, alt_eval=False):
-    """Play ``num_games`` games serially and print a summary."""
+    """Play ``num_games`` games and print a summary.
+
+    Dispatches to the parallel tournament for the v2-optimized shape
+    (random vs alphabeta, default eval); everything else runs serially
+    through `play_game`. No flag exposes the dispatch -- it's purely a
+    perf optimization for the common benchmark case.
+    """
+    if p1_type == "random" and p2_type == "alphabeta" and not alt_eval:
+        _play_games_parallel(depth, num_games, seed)
+        return
+
     print(f"{p1_type} vs. {p2_type}, {num_games} games, depth {depth}")
 
     eval_fn = evaluate_total if alt_eval else evaluate
@@ -220,24 +188,6 @@ def play_games(p1_type, p2_type, depth, num_games, seed, alt_eval=False):
 # ===========================================================================
 # Parallel tournament (random-vs-alphabeta, default eval; fast path)
 # ===========================================================================
-#
-# Three cooperating sections:
-#
-#   1. Single-game core (_play_tournament_game)
-#        One cached game loop used by both the parallel workers and the
-#        tiny-batch inline path. The cache is
-#        `(board, player, depth) -> move` supplied by the caller,
-#        populated lazily from real alphabeta searches.
-#   2. Preseed BFS (_build_preseed and its helpers)
-#        Three-stage BFS from the opening board. Each stage enumerates
-#        AI-on-move positions reachable after one more ply of P1 random
-#        play, then fans them across the pool. The result is a
-#        pre-populated cache shared with every worker.
-#   3. Pool lifecycle
-#        A fresh pool is created inside _run_parallel via a `with`
-#        block -- scoped to exactly one run_tournament call, no cross-
-#        call globals, no atexit handler. Task dispatch uses
-#        chunksize=1 so the pool self-balances across workers.
 #
 # Tightened-benchmark rule (see .evo/project.md): any work that speeds
 # up `run_tournament` must happen inside its call chain. The pool is
@@ -310,6 +260,8 @@ def _worker_play_game(depth, seed, epoch, preseed):
     return _play_tournament_game(depth, seed, _WORKER_CACHE)
 
 
+# --- 2. Preseed: BFS over early-game AI-on-move positions ------------------
+
 def _preseed_one(board, player, depth):
     """Compute a single alphabeta response. Pool entry point for the
     preseed stages; each call pays one real search so the total wall
@@ -320,8 +272,6 @@ def _preseed_one(board, player, depth):
     """
     return (board, player, depth), alphabeta_player(board, player, depth)
 
-
-# --- 2. Preseed: BFS over early-game AI-on-move positions ------------------
 
 def _ai_on_move_after_p1(board):
     """From a P1-on-move `board`, return every reachable board that is
@@ -446,7 +396,7 @@ def _build_preseed(pool, depth):
     return preseed
 
 
-# --- 3. Pool lifecycle -----------------------------------------------------
+# --- 3. Pool lifecycle and public entry point ------------------------------
 
 # Prefer `fork` on macOS: children inherit the already-imported modules,
 # skipping the ~50-100 ms per-worker interpreter startup that `spawn`
@@ -456,9 +406,6 @@ try:
     _MP_CTX = mp.get_context("fork")
 except ValueError:
     _MP_CTX = mp.get_context()
-
-
-# --- 4. Public tournament entry point --------------------------------------
 
 # Monotonic `run_tournament` call counter for per-call worker-cache
 # invalidation. Bumping this invalidates every worker's _WORKER_CACHE.
@@ -530,7 +477,7 @@ def run_tournament(depth, seeds):
     }
 
 
-def play_games_parallel(depth, num_games, seed):
+def _play_games_parallel(depth, num_games, seed):
     """Fast-path adapter: run random-vs-alphabeta via `run_tournament`
     and print the standard summary block.
     """
@@ -598,12 +545,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     validate_args(args, parser)
-
-    if _use_parallel_fast_path(args):
-        play_games_parallel(args.depth, args.games, args.seed)
-    else:
-        play_games(args.p1, args.p2, args.depth, args.games, args.seed,
-                   args.alt_eval)
+    play_games(args.p1, args.p2, args.depth, args.games, args.seed,
+               args.alt_eval)
 
 
 if __name__ == "__main__":
