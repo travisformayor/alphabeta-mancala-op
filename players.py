@@ -1,19 +1,23 @@
 """
 Player functions for Mancala: Random, Minimax, and Alpha-Beta.
 
-Public API (used by run_games.py):
+This module is the public player API. All three players share the same
+``(board, player, ...)`` shape so callers can treat them uniformly:
 
     random_player(board, player) -> pit
     minimax_player(board, player, max_depth, eval_fn=evaluate) -> pit
     alphabeta_player(board, player, max_depth, eval_fn=evaluate) -> pit
 
-The minimax and alpha-beta players started from the class-slide examples
-("Lecture 15 - Games" and "Detailed Alpha-Beta Pruning"). Minimax is
-kept in its textbook form for the project rubric; the alpha-beta player
-has been heavily specialized for speed and lives in
-``_alphabeta_fast.py`` (see that module's docstring for the
-architecture). Its public signature and return values are unchanged --
-only the runtime is optimized.
+``random_player`` and ``minimax_player`` are defined here; minimax and
+alpha-beta both started from the class-slide examples ("Lecture 15 --
+Games" and "Detailed Alpha-Beta Pruning"). Minimax is kept in its
+textbook form for the project rubric (and as a semantic oracle against
+the optimized alpha-beta). Alpha-beta has been heavily specialized for
+speed and lives in ``_alphabeta_fast.py``; it is re-exported below so
+that external callers have a single import path
+(``from players import alphabeta_player``) without needing to know
+which module the implementation sits in. Its public signature and
+return values are unchanged -- only the runtime is optimized.
 """
 
 import math
