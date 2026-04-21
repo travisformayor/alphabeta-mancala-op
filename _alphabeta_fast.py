@@ -60,16 +60,23 @@ trip per child. Each re-implementation is paired with a make/unmake undo so
 the same `buf` list is reused across siblings. Semantics must match
 `logic.apply_move` exactly -- extensive correctness tests during
 optimization verified this across thousands of random positions.
+
+Why the sow/capture/undo code is duplicated and not extracted into a shared
+helper: we tried. An evo experiment factored the inline sow+capture+undo
+blocks (in max_value's [D]/[F] and min_value's [F]) into a shared function
+and measured a consistent d10/100g regression -- at millions of calls per
+benchmark, the call frame overhead ate the readability win. The duplication
+is load-bearing; don't clean it up without re-measuring.
 """
 
 import math
 
-from logic import (
-    get_valid_moves,
-    apply_move,
-    is_game_over,
-    evaluate,
-)
+# `evaluate` is imported only as the identity reference used by
+# `_bind_eval` to decide whether to swap in the specialized inline fast
+# eval. The hot path never calls it: get_valid_moves / apply_move /
+# is_game_over are re-implemented inline in the helpers (see the module
+# docstring for why).
+from logic import evaluate
 
 
 def _first(item):
@@ -208,15 +215,23 @@ def _apply_move_list_p2(board, pit, _NEXT=_NEXT_P2):
 # it in one line. Picked once at `alphabeta_player` entry.
 #
 # Tuple layout (see logic.py for the full board layout):
-#   (pits_start, pits_end, mancala, opp_mancala, opp_pits_end)
+#   (pits_start, pits_end, mancala)
 #
 #   pits_start .. pits_end  -- inclusive pit indices belonging to the player
 #   mancala                 -- that player's mancala index
-#   opp_mancala             -- opponent's mancala index (skipped while sowing)
-#   opp_pits_end            -- opponent's last pit index (used for captures)
+#
+# Note: opp_mancala is NOT in this tuple -- the sow loops use the
+# precomputed _NEXT_P1 / _NEXT_P2 lookup tables (which fold the
+# opp_mancala skip into a single indexed read), so the index itself is
+# never needed at runtime inside the helpers.
+#
+# Note: opp_pits_end also isn't here, because the helpers bind both
+# sides' geometry ("my" + "grandchild") and `opp_pits_end == gc_pits_end`
+# from the outer helper's frame -- we just use `_gc_pits_end` at capture
+# sites and avoid the duplicate binding.
 _PLAYER_GEOMETRY = {
-    1: (0, 5, 6, 13, 12),
-    2: (7, 12, 13, 6, 5),
+    1: (0, 5, 6),
+    2: (7, 12, 13),
 }
 
 
@@ -331,23 +346,15 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     # own side as "my" and its opponent's side as "grandchild" (the
     # grandchild layer's mover is the opponent). Tuple layout is
     # documented at _PLAYER_GEOMETRY.
-    (_mx_pits_start, _mx_pits_end, _mx_mancala,
-     _mx_opp_mancala, _mx_opp_pits_end) = _PLAYER_GEOMETRY[max_player]
-    (_mn_pits_start, _mn_pits_end, _mn_mancala,
-     _mn_opp_mancala, _mn_opp_pits_end) = _PLAYER_GEOMETRY[3 - max_player]
-
-    # Precomputed next-player constants. `max_value` always runs as
-    # max_player, `min_value` always as the opponent, so the "next
-    # player" is a constant across the whole call.
-    _max_next_player = 3 - max_player
-    _min_next_player = max_player
+    _mx_pits_start, _mx_pits_end, _mx_mancala = _PLAYER_GEOMETRY[max_player]
+    _mn_pits_start, _mn_pits_end, _mn_mancala = _PLAYER_GEOMETRY[3 - max_player]
 
     # ----- Hot helpers ----------------------------------------------------
     # Every eval site calls `_fast_eval(board)`. When eval_fn is the default
     # `logic.evaluate`, that's the specialized 1-arg `_fast_eval_p{1,2}`
     # -- a direct function call with no extra wrapping. For custom eval_fn
     # it's the thin shim bound above. Same helper bodies serve both paths.
-    def max_value(board, current_player, depth, alpha, beta,
+    def max_value(board, depth, alpha, beta,
                   _get_valid_moves=_mx_valid,
                   _apply_move=_mx_apply,
                   _max_depth=max_depth,
@@ -357,18 +364,13 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                   _my_pits_start=_mx_pits_start,
                   _my_pits_end=_mx_pits_end,
                   _my_mancala=_mx_mancala,
-                  _opp_mancala=_mx_opp_mancala,
-                  _opp_pits_end=_mx_opp_pits_end,
                   _gc_pits_start=_mn_pits_start,
                   _gc_pits_end=_mn_pits_end,
                   _gc_mancala=_mn_mancala,
-                  _gc_opp_mancala=_mn_opp_mancala,
-                  _gc_opp_pits_end=_mn_opp_pits_end,
                   _my_next=_mx_next,
                   _my_prev=_mx_prev,
                   _gc_next=_mn_next,
                   _gc_prev=_mn_prev,
-                  _next_player=_max_next_player,
                   _term=_term_eval,
                   _min_value=None):
         """MAX-side helper. Dispatches on how close `depth` is to
@@ -396,11 +398,11 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         if next_depth + 2 < _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
-                new_board, _np = _apply_move(board, action)
+                new_board, _ = _apply_move(board, action)
                 scored.append((_fast_eval(new_board), new_board))
             scored.sort(key=_first, reverse=True)
             for _score, new_board in scored:
-                child = _min_value(new_board, _next_player, next_depth, alpha, beta)
+                child = _min_value(new_board, next_depth, alpha, beta)
                 if child > value:
                     if child >= beta:
                         return child
@@ -418,14 +420,16 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         elif next_depth + 2 == _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
-                new_board, _np = _apply_move(board, action)
+                new_board, _ = _apply_move(board, action)
                 scored.append((_fast_eval(new_board), new_board))
             scored.sort(key=_first, reverse=True)
             for _score, new_board in scored:
                 mp1 = new_board[0] + new_board[1] + new_board[2] + new_board[3] + new_board[4] + new_board[5]
                 mp2 = new_board[7] + new_board[8] + new_board[9] + new_board[10] + new_board[11] + new_board[12]
                 if mp1 == 0 or mp2 == 0:
-                    child = _fast_eval(new_board)
+                    # Terminal: reuse the pit sums we just computed, same
+                    # pattern as [B] -- skips the 12-add re-walk in _fast_eval.
+                    child = _term(new_board, mp1, mp2)
                 else:
                     buf = list(new_board)
                     sub_value = _INF
@@ -448,7 +452,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_opposite_pos = -1
                         gc_opponent_stones = 0
                         if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                            gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
+                            gc_opposite_pos = _my_pits_end - (gc_pos - _gc_pits_start)
                             gc_opponent_stones = buf[gc_opposite_pos]
                             if gc_opponent_stones > 0:
                                 buf[_gc_mancala] += 1 + gc_opponent_stones
@@ -460,7 +464,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gcp1 = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
                         gcp2 = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
                         if gcp1 == 0 or gcp2 == 0:
-                            gc_child = _fast_eval(buf)
+                            gc_child = _term(buf, gcp1, gcp2)
                         else:
                             gg_value = _NEG_INF
                             for ggc_pit in range(1, 7):
@@ -481,7 +485,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                                 ggc_opposite_pos = -1
                                 ggc_opponent_stones = 0
                                 if _my_pits_start <= ggc_pos <= _my_pits_end and buf[ggc_pos] == 1:
-                                    ggc_opposite_pos = _opp_pits_end - (ggc_pos - _my_pits_start)
+                                    ggc_opposite_pos = _gc_pits_end - (ggc_pos - _my_pits_start)
                                     ggc_opponent_stones = buf[ggc_opposite_pos]
                                     if ggc_opponent_stones > 0:
                                         buf[_my_mancala] += 1 + ggc_opponent_stones
@@ -546,8 +550,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         # alive at low-depth correctness gates.
         elif next_depth >= _max_depth:
             for action in actions:
-                new_board, next_player = _apply_move(board, action)
-                child = _min_value(new_board, next_player, next_depth, alpha, beta)
+                new_board, _ = _apply_move(board, action)
+                child = _min_value(new_board, next_depth, alpha, beta)
                 if child > value:
                     if child >= beta:
                         return child
@@ -579,7 +583,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 opposite_pos = -1
                 opponent_stones = 0
                 if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
-                    opposite_pos = _opp_pits_end - (pos - _my_pits_start)
+                    opposite_pos = _gc_pits_end - (pos - _my_pits_start)
                     opponent_stones = buf[opposite_pos]
                     if opponent_stones > 0:
                         buf[_my_mancala] += 1 + opponent_stones
@@ -591,7 +595,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
                 p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
                 if p1_sum == 0 or p2_sum == 0:
-                    child = _fast_eval(buf)
+                    child = _term(buf, p1_sum, p2_sum)
                 else:
                     sub_value = _INF
                     for gc_pit in range(1, 7):
@@ -612,7 +616,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_opposite_pos = -1
                         gc_opponent_stones = 0
                         if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                            gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
+                            gc_opposite_pos = _my_pits_end - (gc_pos - _gc_pits_start)
                             gc_opponent_stones = buf[gc_opposite_pos]
                             if gc_opponent_stones > 0:
                                 buf[_gc_mancala] += 1 + gc_opponent_stones
@@ -662,8 +666,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         # [G] Fallback: len(actions) == 1, not a leaf-parent or grandparent case.
         else:
             for action in actions:
-                new_board, next_player = _apply_move(board, action)
-                child = _min_value(new_board, next_player, next_depth, alpha, beta)
+                new_board, _ = _apply_move(board, action)
+                child = _min_value(new_board, next_depth, alpha, beta)
                 if child > value:
                     if child >= beta:
                         return child
@@ -672,7 +676,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         alpha = child
         return value
 
-    def min_value(board, current_player, depth, alpha, beta,
+    def min_value(board, depth, alpha, beta,
                   _get_valid_moves=_mn_valid,
                   _apply_move=_mn_apply,
                   _max_depth=max_depth,
@@ -682,18 +686,13 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                   _my_pits_start=_mn_pits_start,
                   _my_pits_end=_mn_pits_end,
                   _my_mancala=_mn_mancala,
-                  _opp_mancala=_mn_opp_mancala,
-                  _opp_pits_end=_mn_opp_pits_end,
                   _gc_pits_start=_mx_pits_start,
                   _gc_pits_end=_mx_pits_end,
                   _gc_mancala=_mx_mancala,
-                  _gc_opp_mancala=_mx_opp_mancala,
-                  _gc_opp_pits_end=_mx_opp_pits_end,
                   _my_next=_mn_next,
                   _my_prev=_mn_prev,
                   _gc_next=_mx_next,
                   _gc_prev=_mx_prev,
-                  _next_player=_min_next_player,
                   _term=_term_eval,
                   _max_value=None):
         """MIN-side helper. Mirror of `max_value` with cutoff sense
@@ -721,11 +720,11 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         if next_depth + 1 < _max_depth and len(actions) > 1:
             scored = []
             for action in actions:
-                new_board, _np = _apply_move(board, action)
+                new_board, _ = _apply_move(board, action)
                 scored.append((_fast_eval(new_board), new_board))
             scored.sort(key=_first)
             for _score, new_board in scored:
-                child = _max_value(new_board, _next_player, next_depth, alpha, beta)
+                child = _max_value(new_board, next_depth, alpha, beta)
                 if child < value:
                     if child <= alpha:
                         return child
@@ -735,8 +734,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         # [E] Leaf-parent fallback: children are leaves.
         elif next_depth >= _max_depth:
             for action in actions:
-                new_board, next_player = _apply_move(board, action)
-                child = _max_value(new_board, next_player, next_depth, alpha, beta)
+                new_board, _ = _apply_move(board, action)
+                child = _max_value(new_board, next_depth, alpha, beta)
                 if child < value:
                     if child <= alpha:
                         return child
@@ -766,7 +765,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 opposite_pos = -1
                 opponent_stones = 0
                 if _my_pits_start <= pos <= _my_pits_end and buf[pos] == 1:
-                    opposite_pos = _opp_pits_end - (pos - _my_pits_start)
+                    opposite_pos = _gc_pits_end - (pos - _my_pits_start)
                     opponent_stones = buf[opposite_pos]
                     if opponent_stones > 0:
                         buf[_my_mancala] += 1 + opponent_stones
@@ -778,7 +777,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                 p1_sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5]
                 p2_sum = buf[7] + buf[8] + buf[9] + buf[10] + buf[11] + buf[12]
                 if p1_sum == 0 or p2_sum == 0:
-                    child = _fast_eval(buf)
+                    child = _term(buf, p1_sum, p2_sum)
                 else:
                     sub_value = _NEG_INF
                     for gc_pit in range(1, 7):
@@ -799,7 +798,7 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
                         gc_opposite_pos = -1
                         gc_opponent_stones = 0
                         if _gc_pits_start <= gc_pos <= _gc_pits_end and buf[gc_pos] == 1:
-                            gc_opposite_pos = _gc_opp_pits_end - (gc_pos - _gc_pits_start)
+                            gc_opposite_pos = _my_pits_end - (gc_pos - _gc_pits_start)
                             gc_opponent_stones = buf[gc_opposite_pos]
                             if gc_opponent_stones > 0:
                                 buf[_gc_mancala] += 1 + gc_opponent_stones
@@ -849,8 +848,8 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
         # [G] Fallback.
         else:
             for action in actions:
-                new_board, next_player = _apply_move(board, action)
-                child = _max_value(new_board, next_player, next_depth, alpha, beta)
+                new_board, _ = _apply_move(board, action)
+                child = _max_value(new_board, next_depth, alpha, beta)
                 if child < value:
                     if child <= alpha:
                         return child
@@ -893,11 +892,11 @@ def alphabeta_player(board, player, max_depth, eval_fn=evaluate):
     best_action = None
     scored = []
     for action in _mx_valid(board):
-        new_board, _np = _mx_apply(board, action)
+        new_board, _ = _mx_apply(board, action)
         scored.append((_fast_eval(new_board), action, new_board))
     scored.sort(key=_first, reverse=True)
     for _score, action, new_board in scored:
-        child_value = min_value(new_board, _max_next_player, 1, alpha, beta)
+        child_value = min_value(new_board, 1, alpha, beta)
         if child_value > value:
             value = child_value
             best_action = action
