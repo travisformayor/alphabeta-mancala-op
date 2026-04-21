@@ -4,13 +4,5 @@
 # Python
 __pycache__/
 
-# LaTeX
-*.aux
-*.log
-*.fls
-*.out
-*.fdb_latexmk
-*.synctex.gz
-
-# Evo backup
-evo-run-2026-04-19.tar.gz
+# evo
+.evo/
